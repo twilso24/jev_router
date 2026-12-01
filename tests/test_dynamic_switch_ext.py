@@ -384,3 +384,188 @@ if __name__ == '__main__':
             print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
     print(f'--- {len(tests) - failed}/{len(tests)} passed')
     sys.exit(1 if failed else 0)
+
+
+def test_dynamic_message_id_replay_does_not_double_advance_or_switch():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    ctx.set_data('jev_dynamic_switch_state', ds.new_state())
+    for _ in range(2):
+        asyncio.run(ext.execute(agent=agent, data={
+            'message': 'refactor this module now', 'message_id': 'message-1'}))
+    assert calls['query'] == 1, calls
+    assert not calls['initialize'], calls
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 1
+    _run(ext, message='refactor this module now')
+    assert calls['query'] == 2, calls
+    assert len(calls['initialize']) == 1, calls
+    assert ctx.agent0.config.profile == 'developer'
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 2
+
+
+def test_dynamic_same_text_distinct_message_ids_reach_independent_streak():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    ctx.set_data('jev_dynamic_switch_state', ds.new_state())
+    for message_id in ('message-1', 'message-2'):
+        asyncio.run(ext.execute(agent=agent, data={
+            'message': 'refactor this module now', 'message_id': message_id}))
+    assert calls['query'] == 2, calls
+    assert len(calls['initialize']) == 1, calls
+    assert ctx.agent0.config.profile == 'developer'
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 2
+
+
+def test_dynamic_decision_record_observes_switch_once():
+    calls = _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    state = ds.record_match(ds.new_state(), 'coding', 'developer', 0.9)
+    ctx.set_data('jev_dynamic_switch_state', state)
+    asyncio.run(ext.execute(agent=agent, data={
+        'message': 'refactor this module now', 'message_id': 'message-2'}))
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['kind'] == 'dynamic_switch'
+    assert event['outcome'] == 'switched'
+    assert event['application_result'] == 'switched'
+    assert event['reason_code'] == 'consecutive_ready'
+    assert event['decision_id'] == 'dynamic_switch:ctx-dyn:message-2'
+    assert event['previous_profile'] == 'agent0'
+    assert event['suggested_profile'] == 'developer'
+    assert event['current_profile'] == 'developer'
+    assert event['effective_profile'] == 'developer'
+    assert event['confidence'] == 0.9
+    assert event['flags']['dynamic_switch_enabled'] is True
+    assert event['prerequisites']['delegation_auto'] is True
+    assert event['delivery_identity_source'] == 'message_id'
+    assert event['streak'] == 2
+    assert 'executed' not in event
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 2
+
+
+def test_dynamic_retained_records_streak_once_without_switch_claim():
+    _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    ctx.set_data('jev_dynamic_switch_state', ds.new_state())
+    _run(ext)
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['outcome'] == event['application_result'] == 'retained'
+    assert event['reason_code'] == 'consecutive_incomplete'
+    assert event['current_profile'] == event['effective_profile'] == 'agent0'
+    assert event['suggested_profile'] == 'developer'
+    assert event['streak'] == 1
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 1
+
+
+def test_dynamic_init_failure_records_failed_and_saves_streak_once():
+    _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    state = ds.record_match(ds.new_state(), 'coding', 'developer', 0.9)
+    ctx.set_data('jev_dynamic_switch_state', state)
+    sys.modules['initialize'].initialize_agent = (
+        lambda override_settings=None: (_ for _ in ()).throw(RuntimeError('boom')))
+    _run(ext)
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['outcome'] == event['application_result'] == 'failed'
+    assert event['reason_code'] == 'profile_apply_error'
+    assert event['current_profile'] == event['effective_profile'] == 'agent0'
+    assert event['suggested_profile'] == 'developer'
+    saved = ctx.get_data('jev_dynamic_switch_state')
+    assert saved['streak'] == 2 and saved['last_switch_profile'] is None
+
+
+def test_dynamic_query_error_records_failed_without_streak_advance():
+    _install_stubs()
+    async def fail(*args, **kwargs):
+        raise RuntimeError('offline')
+    sys.modules['usr.plugins.jev_router.helpers.jev'].query = fail
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    original = ds.new_state()
+    ctx.set_data('jev_dynamic_switch_state', original)
+    _run(ext)
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['outcome'] == event['application_result'] == 'failed'
+    assert event['reason_code'] == 'query_error'
+    assert event['confidence'] is None
+    assert event['current_profile'] == 'agent0'
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 0
+
+
+def test_dynamic_manual_lock_and_disabled_gate_emit_noop():
+    for profile, cfg, state, reason in (
+            ('researcher', CFG, 'locked', 'manual_profile_lock'),
+            ('agent0', dict(CFG, dynamic_switch_enabled=False), 'ready', 'dynamic_switch_disabled'),
+            ('agent0', dict(CFG, delegation_mode='advise'), 'ready', 'delegation_not_auto')):
+        _install_stubs()
+        sys.modules['helpers.plugins'].get_plugin_config = (
+            lambda name, agent=None, _cfg=cfg, **kw: dict(_cfg) if name == 'jev_router' else {})
+        mod = _load()
+        msgs = []
+        mod._dbg = msgs.append
+        agent, ctx, ext = _make(mod, profile=profile)
+        from usr.plugins.jev_router.helpers import dynamic_switch as ds
+        value = ds.new_state()
+        if state == 'ready':
+            value = ds.record_match(value, 'coding', 'developer', 0.9)
+        ctx.set_data('jev_dynamic_switch_state', value)
+        _run(ext)
+        import json
+        events = [json.loads(m[len('profile_decision '):]) for m in msgs
+                  if m.startswith('profile_decision ')]
+        assert len(events) == 1, (reason, msgs)
+        assert events[0]['outcome'] == events[0]['application_result'] == 'no-op'
+        assert events[0]['reason_code'] == reason
+        assert events[0]['current_profile'] == profile
+        assert events[0]['confidence'] is None
+
+
+def test_dynamic_no_id_fallback_is_explicitly_best_effort():
+    _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    ctx.set_data('jev_dynamic_switch_state', ds.new_state())
+    asyncio.run(ext.execute(agent=agent, data={'message': 'refactor this module now'}))
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    assert events[0]['delivery_identity_source'] == 'context_text_fallback'
+    assert events[0]['deduplication_scope'] == 'best_effort_context_text'

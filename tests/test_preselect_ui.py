@@ -124,7 +124,7 @@ def _make(mod, profile='agent0'):
 
 
 def _run(ext, message='fix this python bug'):
-    asyncio.run(ext.execute(agent=ext.agent, data={'message': message, 'attachment_paths': []}))
+    asyncio.run(ext.execute(agent=ext.agent, data={'message': message, 'message_id': 'message-1', 'attachment_paths': []}))
 
 
 def test_fresh_chat_swaps_profile():
@@ -270,3 +270,159 @@ if __name__ == '__main__':
             print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
     print(f'--- {len(tests) - failed}/{len(tests)} passed')
     sys.exit(1 if failed else 0)
+
+
+def test_profile_decision_record_observes_verified_application():
+    calls = _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx, = _make(mod)
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    _run(ext, message='fix this python bug')
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['kind'] == 'preselect'
+    assert event['outcome'] == 'applied'
+    assert event['application_result'] == 'applied'
+    assert event['reason_code'] == 'task_profile_match'
+    assert event['decision_id'] == 'preselect:ctx-test:message-1'
+    assert event['previous_profile'] == 'agent0'
+    assert event['suggested_profile'] == 'developer'
+    assert event['current_profile'] == 'developer'
+    assert event['effective_profile'] == 'developer'
+    assert event['confidence'] == 0.9
+    assert event['flags']['chat_preselect'] is True
+    assert event['prerequisites']['plugin_enabled'] is True
+    assert event['delivery_identity_source'] == 'message_id'
+    assert 'executed' not in event
+    assert ctx.get_data('jev_preselect_ui_decision') == event['decision_id']
+
+
+def test_preselect_replay_same_message_id_does_not_requery_or_reapply():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx = _make(mod)
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    for _ in range(2):
+        asyncio.run(ext.execute(agent=agent, data={
+            'message': 'fix this python bug', 'message_id': 'message-1'}))
+    assert calls['query'] == 1, calls
+    assert len(calls['initialize']) == 1, calls
+    assert calls['saved'] == 1 and len(calls['dirty']) == 1, calls
+    assert ctx.get_data('jev_preselect_ui_decision') == 'preselect:ctx-test:message-1'
+
+
+def test_preselect_distinct_id_does_not_override_nondefault_profile():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx = _make(mod)
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    for message_id in ('message-1', 'message-2'):
+        asyncio.run(ext.execute(agent=agent, data={
+            'message': 'fix this python bug', 'message_id': message_id}))
+    assert calls['query'] == 1, calls
+    assert calls['initialize'] == [{'agent_profile': 'developer'}], calls
+    assert ctx.agent0.config.profile == 'developer'
+    # The second delivery is independent, but cannot bypass profile precedence.
+    assert ctx.get_data('jev_preselect_ui_decision') == 'preselect:ctx-test:message-2'
+
+
+def test_preselect_init_failure_records_failed_and_actual_profile():
+    _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx = _make(mod)
+    sys.modules['initialize'].initialize_agent = (
+        lambda override_settings=None: (_ for _ in ()).throw(RuntimeError('boom')))
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    _run(ext)
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['outcome'] == event['application_result'] == 'failed'
+    assert event['reason_code'] == 'profile_apply_error'
+    assert event['previous_profile'] == event['current_profile'] == 'agent0'
+    assert event['effective_profile'] == 'agent0'
+    assert event['suggested_profile'] == 'developer'
+    assert event['decision_id'] == 'preselect:ctx-test:message-1'
+    assert 'executed' not in event
+
+
+def test_preselect_agent0_fallback_records_retained_with_error_reason():
+    calls = _install_stubs()
+    async def fail(*args, **kwargs):
+        calls['query'] += 1
+        raise RuntimeError('offline')
+    sys.modules['usr.plugins.jev_router.helpers.jev'].query = fail
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx = _make(mod)
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    _run(ext)
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    event = events[0]
+    assert event['outcome'] == event['application_result'] == 'retained'
+    assert event['reason_code'] == 'query_error'
+    assert event['confidence'] is None
+    assert event['suggested_profile'] == 'agent0'
+    assert event['current_profile'] == event['effective_profile'] == 'agent0'
+    assert not calls['initialize']
+
+
+def test_preselect_manual_and_disabled_controls_emit_noop():
+    for profile, cfg, reason in (
+            ('researcher', CFG, 'manual_profile_lock'),
+            ('agent0', dict(CFG, chat_preselect=False), 'chat_preselect_disabled'),
+            ('agent0', dict(CFG, enabled=False), 'routing_disabled')):
+        _install_stubs()
+        sys.modules['helpers.plugins'].get_plugin_config = (
+            lambda name, agent=None, _cfg=cfg, **kw: dict(_cfg) if name == 'jev_router' else {})
+        mod = _load()
+        msgs = []
+        mod._dbg = msgs.append
+        agent, ctx = _make(mod, profile=profile)
+        ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+        ext.agent = agent
+        _run(ext)
+        import json
+        events = [json.loads(m[len('profile_decision '):]) for m in msgs
+                  if m.startswith('profile_decision ')]
+        assert len(events) == 1, (reason, msgs)
+        assert events[0]['outcome'] == events[0]['application_result'] == 'no-op'
+        assert events[0]['reason_code'] == reason
+        assert events[0]['current_profile'] == profile
+        assert events[0]['confidence'] is None
+        assert events[0]['decision_id'] == 'preselect:ctx-test:message-1'
+
+
+def test_preselect_no_id_fallback_is_explicitly_best_effort():
+    _install_stubs()
+    mod = _load()
+    msgs = []
+    mod._dbg = msgs.append
+    agent, ctx = _make(mod)
+    ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+    ext.agent = agent
+    asyncio.run(ext.execute(agent=agent, data={'message': 'fix this python bug'}))
+    import json
+    events = [json.loads(m[len('profile_decision '):]) for m in msgs
+              if m.startswith('profile_decision ')]
+    assert len(events) == 1, msgs
+    assert events[0]['delivery_identity_source'] == 'context_text_fallback'
+    assert events[0]['deduplication_scope'] == 'best_effort_context_text'

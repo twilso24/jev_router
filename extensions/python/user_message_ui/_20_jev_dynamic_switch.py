@@ -11,8 +11,15 @@ Spec: docs/specs/dynamic-profile-switch.md (user-approved policy):
 - Swap uses the sanctioned pattern from api/agent_profile_set.py:
   initialize_agent -> assign config -> persist -> mark dirty.
 - Never raises; any failure keeps the current profile.
+
+This hook consumes the additive T4 `DynamicSwitchOutcome` contract. It only
+reports `switched` after the real context mutation has been verified, and
+never claims subordinate execution. Optional framework `message_id` delivery
+identity is used for deduplication when present; without one, the legacy
+(cleaned-text, context) digest fallback remains as documented best effort.
 """
 import hashlib
+import json
 import os
 import time
 import traceback
@@ -20,8 +27,9 @@ import traceback
 from helpers.extension import Extension
 
 _STATE_KEY = 'jev_dynamic_switch_state'
-_FIRED = {}  # per-context digest cache
-_FIRED_MAX = 512
+_SEEN_KEY = 'jev_dynamic_switch_deliveries'
+_SEEN = {}
+_SEEN_MAX = 512
 DEBUG_LOG = os.environ.get('JEV_ROUTER_DEBUG_LOG') or '/a0/tmp/jev_router_debug.log'
 
 
@@ -59,6 +67,55 @@ def _questions() -> dict:
     }
 
 
+def _clean(data, key: str, default: str = '') -> str:
+    try:
+        value = data.get(key, default)
+        return '' if value is None else str(value)
+    except Exception:
+        return default
+
+
+def _context_id(context) -> str:
+    try:
+        return str(getattr(context, 'id', '') or '')
+    except Exception:
+        return ''
+
+
+def _delivery(data, fallback_key: str):
+    mid = _clean(data, 'message_id')
+    if mid:
+        return 'message_id', mid, 'message_id_replay'
+    return ('context_text_fallback', fallback_key, 'best_effort_context_text')
+
+
+def _decision_id(context, delivery) -> str:
+    prefix = f'dynamic_switch:{_context_id(context)}:{delivery[1]}'
+    if len(prefix) <= 96:
+        return prefix
+    return (f'dynamic_switch:{_context_id(context)}:'
+            + hashlib.sha256(prefix.encode('utf-8')).hexdigest()[:32])
+
+
+def _remember_delivery(context, delivery, seen_ctx: dict) -> bool:
+    if delivery[0] == 'message_id':
+        key = (_context_id(context), delivery[0], delivery[1])
+        if key in _SEEN:
+            return True
+        _SEEN[key] = True
+        while len(_SEEN) > _SEEN_MAX:
+            _SEEN.pop(next(iter(_SEEN)))
+        return False
+    # Legacy fallback: bounded process-local context+text digest cache.
+    key = (_context_id(context), delivery[0], delivery[1])
+    if key in _SEEN:
+        return True
+    _SEEN[key] = True
+    while len(_SEEN) > _SEEN_MAX:
+        _SEEN.pop(next(iter(_SEEN)))
+    return False
+
+
 class JevDynamicSwitch(Extension):
 
     async def execute(self, data: dict = None, **kwargs) -> None:
@@ -69,9 +126,21 @@ class JevDynamicSwitch(Extension):
             context = getattr(agent, 'context', None)
             if context is None or not isinstance(data, dict):
                 return
-            message = str(data.get('message') or '').strip()
+            message = _clean(data, 'message').strip()
             if not message:
                 return
+
+            try:
+                from usr.plugins.jev_router.helpers import (
+                    fastpath as _fastpath, messages as _messages)
+                fallback_key = hashlib.sha256(
+                    _messages.extract_user_text(message).encode(
+                        'utf-8', 'replace')).hexdigest()[:16]
+            except Exception:
+                fallback_key = hashlib.sha256(
+                    message.encode('utf-8', 'replace')).hexdigest()[:16]
+            delivery = _delivery(data, fallback_key)
+            decision_id = _decision_id(context, delivery)
 
             # Idle only: never swap while a loop is active.
             try:
@@ -96,8 +165,7 @@ class JevDynamicSwitch(Extension):
                 state = None
             try:
                 from helpers import settings as settings_mod
-                default_profile = str(
-                    settings_mod.get_settings().get('agent_profile') or '')
+                default_profile = _clean(settings_mod.get_settings(), 'agent_profile')
             except Exception:
                 default_profile = ''
             current_profile = str(
@@ -105,8 +173,9 @@ class JevDynamicSwitch(Extension):
             if not default_profile or current_profile != default_profile:
                 auto_target = str((state or {}).get('last_switch_profile') or '')
                 if current_profile != auto_target:
-                    _dbg('skip: manual profile lock at '
-                         + (current_profile or '?'))
+                    self._emit(context, agent, decision_id, delivery, None,
+                              current_profile, outcome='no-op',
+                              reason_code='manual_profile_lock')
                     return
 
             # Fresh-chat split: message 1 belongs to preselect. This runtime
@@ -136,41 +205,48 @@ class JevDynamicSwitch(Extension):
             from usr.plugins.jev_router.helpers import dynamic_switch as ds
             from usr.plugins.jev_router.helpers.gate import routing_allowed_agent
             if not routing_allowed_agent(agent, cfg):
-                _dbg('skip: routing disabled (global or per-chat)')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='no-op',
+                          reason_code='routing_disabled')
                 return
+
+            decision = ds.evaluate_state(
+                state, 'other', None, None, cfg,
+                current_profile=current_profile or None,
+                previous_profile=current_profile or None,
+                profiles=None, now=None)
+            if decision.outcome == 'no-op':
+                self._emit(context, agent, decision_id, delivery, decision,
+                          current_profile, outcome='no-op',
+                          reason_code=decision.reason_code)
+                return
+
             if not ds.should_dynamic_switch(cfg):
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='no-op',
+                          reason_code='dynamic_switch_disabled')
                 return
 
             from usr.plugins.jev_router.helpers import jev as jev_mod
             key = jev_mod.resolve_api_key(cfg, os.environ)
             if not key:
-                _dbg('skip: no TypeSafe API key configured')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='no-op',
+                          reason_code='api_key_missing')
                 return
 
             # Trivial message: skip Jev entirely (mirrors the router fast path).
             try:
-                from usr.plugins.jev_router.helpers import (
-                    fastpath as _fastpath, messages as _messages)
-                _clean = _messages.extract_user_text(message)
-                _trivial = _fastpath.is_trivial(_clean)
+                _clean_msg = _messages.extract_user_text(message)
+                _trivial = _fastpath.is_trivial(_clean_msg)
             except Exception:
-                _clean = message
+                _clean_msg = message
                 _trivial = False
             if _trivial:
-                _dbg('skip: trivial message (fast path)')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='no-op',
+                          reason_code='trivial_message')
                 return
-
-            # Dedup: one judgment per (context, digest) within this process;
-            # collapses concurrent duplicate fires of the same message.
-            _digest = hashlib.sha256(
-                _clean.encode('utf-8', 'replace')).hexdigest()[:16]
-            _fkey = (str(getattr(context, 'id', '') or ''), _digest)
-            if _FIRED.get(_fkey):
-                _dbg('skip: duplicate fire digest=' + _digest)
-                return
-            _FIRED[_fkey] = True
-            while len(_FIRED) > _FIRED_MAX:
-                _FIRED.pop(next(iter(_FIRED)))
 
             # Validate against actually available profiles.
             try:
@@ -179,7 +255,15 @@ class JevDynamicSwitch(Extension):
             except Exception:
                 profiles = []
             if not profiles:
-                _dbg('skip: no agent profiles available')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='no-op',
+                          reason_code='profiles_unavailable')
+                return
+
+            # Dedup: one judgment per (context, delivery) within this process;
+            # collapses concurrent duplicate fires of the same message.
+            if _remember_delivery(context, delivery, {}):
+                _dbg('skip: duplicate delivery ' + _context_id(context))
                 return
 
             # One bounded Jev judgment. We are inside the live event loop
@@ -189,71 +273,141 @@ class JevDynamicSwitch(Extension):
                 key, model, float(cfg.get('jev_timeout') or 30))
 
             async def _query_fn(c, s, questions, m):
-                return await jev_mod.query(c, s, questions, m)
+                result = await jev_mod.query(c, s, questions, m)
+                if not isinstance(result, dict) or not isinstance(
+                        result.get('answers'), dict):
+                    return {}
+                return result
 
             import asyncio
             try:
                 result = await asyncio.wait_for(
                     _query_fn(client, {'message': message}, _questions(), model),
                     timeout=max(float(cfg.get('jev_timeout_s') or 2.0), 0.1))
+            except asyncio.TimeoutError:
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='failed',
+                          reason_code='query_timeout')
+                return
             except Exception as exc:
-                _dbg(f'jev query failed ({type(exc).__name__}: '
-                     f'{str(exc)[:120]}); keeping current profile')
+                _dbg(f'jev query failed ({type(exc).__name__}); '
+                     f'keeping current profile')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='failed',
+                          reason_code='query_error')
                 return
 
-            answers = (result or {}).get('answers') or {}
+            answers = result.get('answers') or {}
             tc = answers.get('task_class')
             if not isinstance(tc, dict):
-                _dbg('jev returned malformed task_class; keeping current profile')
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='failed',
+                          reason_code='malformed_response')
                 return
             choice = tc.get('choice')
-            try:
-                conf = float(tc.get('confidence') or 0.0)
-            except (TypeError, ValueError):
-                conf = 0.0
-
-            profile, reason = ds.decide(choice, conf, profiles, cfg)
-            if not isinstance(state, dict):
-                state = ds.new_state()
+            conf = tc.get('confidence')
+            if not isinstance(choice, str) or not choice.strip():
+                self._emit(context, agent, decision_id, delivery, None,
+                          current_profile, outcome='failed',
+                          reason_code='malformed_response')
+                return
 
             now = time.time()
-            cooldown = float(cfg.get('dynamic_switch_cooldown_seconds') or 30.0)
-            consecutive = cfg.get('dynamic_switch_consecutive') or 2
-            do_switch = ds.should_switch(
-                state, choice, profile, conf,
-                now=now, cooldown_seconds=cooldown, consecutive=consecutive)
-            state = ds.record_match(state, choice, profile, conf)
+            decision = ds.evaluate_state(
+                state, choice, ds.TASK_TO_PROFILE.get(choice), conf, cfg,
+                current_profile=current_profile or None,
+                previous_profile=current_profile or None,
+                profiles=profiles, now=now)
 
-            _dbg('decision: ' + reason
-                 + ' streak=' + str(state.get('streak')))
+            if decision.outcome == 'failed':
+                self._emit(context, agent, decision_id, delivery, decision,
+                          current_profile, outcome='failed',
+                          reason_code=decision.reason_code)
+                if isinstance(decision.next_state, dict):
+                    context.set_data(_STATE_KEY, decision.next_state)
+                return
 
-            if do_switch and profile and profile != current_profile:
-                _dbg('switching agent_profile=' + profile)
-                from initialize import initialize_agent
-                config = initialize_agent(
-                    override_settings={'agent_profile': profile})
-                context.config = config
-                agent.config = config
+            next_state = dict(decision.next_state or state)
+
+            if decision.outcome == 'suggested' and decision.suggested_profile:
+                target = decision.suggested_profile
                 try:
-                    from helpers.persist_chat import save_tmp_chat
-                    save_tmp_chat(context)
-                except Exception:
-                    _dbg('save_tmp_chat failed:\n'
-                         + traceback.format_exc()[:300])
-                try:
-                    from helpers.state_monitor_integration import (
-                        mark_dirty_for_context)
-                    mark_dirty_for_context(
-                        context.id, reason='jev_dynamic_switch')
-                except Exception:
-                    _dbg('mark_dirty failed:\n' + traceback.format_exc()[:300])
-                state['last_switch_time'] = now
-                state['last_switch_profile'] = profile
+                    from initialize import initialize_agent
+                    config = initialize_agent(
+                        override_settings={'agent_profile': target})
+                    context.config = config
+                    agent.config = config
+                    verified = str(
+                        getattr(getattr(agent, 'config', None), 'profile', '') or '')
+                    if (verified != target
+                            or getattr(context.config, 'profile', None) != target):
+                        raise RuntimeError('profile assignment not reflected')
+                    try:
+                        from helpers.persist_chat import save_tmp_chat
+                        save_tmp_chat(context)
+                    except Exception:
+                        _dbg('save_tmp_chat failed:\n'
+                             + traceback.format_exc()[:300])
+                    try:
+                        from helpers.state_monitor_integration import (
+                            mark_dirty_for_context)
+                        mark_dirty_for_context(
+                            context.id, reason='jev_dynamic_switch')
+                    except Exception:
+                        _dbg('mark_dirty failed:\n'
+                             + traceback.format_exc()[:300])
+                    next_state['last_switch_time'] = now
+                    next_state['last_switch_profile'] = target
+                    self._emit(context, agent, decision_id, delivery, decision,
+                              current_profile, outcome='switched',
+                              reason_code=decision.reason_code)
+                except Exception as exc:
+                    _dbg('ERROR ' + traceback.format_exc()[:300])
+                    self._emit(context, agent, decision_id, delivery, decision,
+                              current_profile, outcome='failed',
+                              reason_code='profile_apply_error')
+                context.set_data(_STATE_KEY, next_state)
+                return
 
-            try:
-                context.set_data(_STATE_KEY, state)
-            except Exception:
-                _dbg('state save failed:\n' + traceback.format_exc()[:300])
+            # Retained/no-profile-match: keep current profile; still record
+            # the judgment through the T4 outcome's next_state.
+            self._emit(context, agent, decision_id, delivery, decision,
+                      current_profile, outcome='retained',
+                      reason_code=decision.reason_code)
+            context.set_data(_STATE_KEY, next_state)
         except Exception:
             _dbg('ERROR ' + traceback.format_exc()[:300])
             return
+
+    def _emit(self, context, agent, decision_id, delivery, decision,
+              current_profile, *, outcome, reason_code):
+        try:
+            current = str(
+                getattr(getattr(agent, 'config', None), 'profile', '') or '')
+            event = {
+                'kind': 'dynamic_switch', 'outcome': 'no-op',
+                'reason_code': '', 'previous_profile': None,
+                'suggested_profile': None, 'confidence': None,
+                'flags': {}, 'prerequisites': {},
+                'streak': 0, 'cooldown_blocked': False,
+            }
+            if decision is not None:
+                event.update(decision.as_dict())
+            event.update({
+                'kind': 'dynamic_switch',
+                'outcome': outcome,
+                'application_result': outcome,
+                'reason_code': reason_code,
+                'decision_id': decision_id,
+                'previous_profile': current_profile or None,
+                'suggested_profile': (
+                    event.get('suggested_profile') or None),
+                'current_profile': current or None,
+                'effective_profile': current or None,
+                'delivery_identity_source': delivery[0],
+                'deduplication_scope': delivery[2],
+            })
+            _dbg('profile_decision ' + json.dumps(
+                event, sort_keys=True, separators=(',', ':')))
+        except Exception:
+            pass
