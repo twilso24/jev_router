@@ -3,3 +3,6 @@ __pycache__/
 .a0proj/
 wire-state.json
 plugin/
+
+docs/plans/
+docs/specs/
