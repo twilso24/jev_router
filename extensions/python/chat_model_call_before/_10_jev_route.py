@@ -399,6 +399,11 @@ class JevRouteChatCall(Extension):
             import hashlib
             digest = hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:16]
 
+            # Read observability settings from plugin config (needed for cache key)
+            obs_fallback = cfg.get('obs_fallback_enabled', True)
+            obs_session = cfg.get('obs_session_enabled', True)
+            obs_shadow = cfg.get('obs_shadow_enabled', True)
+
             entries = _pool_entries()
             fingerprint = pool_mod.pool_fingerprint(entries)
             # Auto-wire: re-sync band orders with the live pool on every
@@ -426,12 +431,18 @@ class JevRouteChatCall(Extension):
                 'utf-8', 'replace')).hexdigest()[:8]
             agent_profile = str(
                 getattr(getattr(_ctx, 'config', None), 'profile', '') or '')
-            cache_key = f'{digest}:{fingerprint}:{sess_sig}:{agent_profile}'
+            # Include observability flags in cache key so changes invalidate cache
+            obs_key = f'fb={1 if obs_fallback else 0}:sh={1 if obs_shadow else 0}:ss={1 if obs_session else 0}'
+            # Use effective judge model from config (same source as rest of execute)
+            jev_model_key = str(cfg.get('jev_model') or 'jev-latest').strip()
+            if not jev_model_key:
+                jev_model_key = 'jev-latest'
+            cache_key = f'{digest}:{fingerprint}:{sess_sig}:{agent_profile}:{jev_model_key}:{obs_key}'
             cache_key = f'{session_id}:{cache_key}'
             cached = DECISION_CACHE.get(cache_key)
             if cached is not None:
                 entry, reason = cached
-                _dbg(f'cache hit key={cache_key} entry={entry is not None}')
+                _dbg(f'cache_hit key={cache_key[:32]}... entry={entry is not None} reason_len={len(reason) if reason else 0}')
                 if entry is not None:
                     if hasattr(entry, 'provider') and hasattr(entry, 'model'):
                         # Cache the immutable routing decision, not a mutable
@@ -448,6 +459,8 @@ class JevRouteChatCall(Extension):
                     call_data['model'] = _prepare_routed_model(
                         self, cached_result, fallback_from_preset=None)
                 return
+            else:
+                _dbg(f'cache_miss key={cache_key[:32]}...')
 
             advice_pending = {'text': None}
 

@@ -7,6 +7,8 @@ task-class judgment; explicit user choice always wins; never raises.
 """
 import os
 import asyncio
+import math
+from dataclasses import dataclass
 from pathlib import Path
 
 DEBUG_LOG = Path(os.environ.get('JEV_ROUTER_DEBUG_LOG') or '/a0/tmp/jev_router_debug.log')
@@ -32,6 +34,166 @@ def _dbg(msg: str) -> None:
             f.write(stamp + ' [preselect] ' + msg + chr(10))
     except Exception:
         pass
+
+
+@dataclass(frozen=True)
+class PreselectOutcome:
+    """A stable, helper-only preselect decision record.
+
+    Reports what the helper *recommends* or why it did nothing. It never
+    claims the profile was applied to a context or that a subordinate ran:
+    those are T5 observations after the real mutation/execution is seen.
+    """
+    kind: str = 'preselect'
+    outcome: str = ''
+    reason_code: str = ''
+    previous_profile: str | None = None
+    suggested_profile: str | None = None
+    confidence: float | None = None
+    flags: dict = None
+    prerequisites: dict = None
+
+    def as_dict(self) -> dict:
+        return {
+            'kind': self.kind,
+            'outcome': self.outcome,
+            'reason_code': self.reason_code,
+            'previous_profile': self.previous_profile,
+            'suggested_profile': self.suggested_profile,
+            'confidence': self.confidence,
+            'flags': self.flags,
+            'prerequisites': self.prerequisites,
+        }
+
+
+def _flags(cfg: dict) -> dict:
+    return {
+        'enabled': bool(cfg.get('enabled')),
+        'chat_preselect': bool(cfg.get('chat_preselect')),
+        'confidence_threshold': CONFIDENCE_THRESHOLD,
+    }
+
+
+def _prereqs(cfg: dict) -> dict:
+    return {
+        'plugin_enabled': bool(cfg.get('enabled')),
+        'chat_preselect': bool(cfg.get('chat_preselect')),
+    }
+
+
+def _confidence_or_none(value) -> float | None:
+    """Return a finite confidence float, or None for absent/invalid values."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return number
+
+
+def decide_outcome(task_class: str, confidence, profiles: list, cfg: dict,
+                   previous_profile: str | None = None) -> PreselectOutcome:
+    """Preselect recommendation/inert decision as a stable record.
+
+    Mirrors `decide` but returns a schema-stable record. `outcome` is one
+    of selected/retained/failed; it never claims application or execution.
+    """
+    previous = previous_profile or None
+    conf = _confidence_or_none(confidence)
+    flags = _flags(cfg)
+    prereqs = _prereqs(cfg)
+
+    if task_class in ('chat', 'other'):
+        if DEFAULT_PROFILE in (profiles or []):
+            return PreselectOutcome(
+                outcome='selected', reason_code='chat_fallback',
+                previous_profile=previous, suggested_profile=DEFAULT_PROFILE,
+                confidence=conf, flags=flags, prerequisites=prereqs)
+        return PreselectOutcome(
+            outcome='failed', reason_code='fallback_unavailable',
+            previous_profile=previous, suggested_profile=None,
+            confidence=conf, flags=flags, prerequisites=prereqs)
+
+    if conf is None:
+        if DEFAULT_PROFILE in (profiles or []):
+            return PreselectOutcome(
+                outcome='selected', reason_code='confidence_unavailable_fallback',
+                previous_profile=previous, suggested_profile=DEFAULT_PROFILE,
+                confidence=None, flags=flags, prerequisites=prereqs)
+        return PreselectOutcome(
+            outcome='failed', reason_code='fallback_unavailable',
+            previous_profile=previous, suggested_profile=None,
+            confidence=None, flags=flags, prerequisites=prereqs)
+
+    if conf < CONFIDENCE_THRESHOLD:
+        if DEFAULT_PROFILE in (profiles or []):
+            return PreselectOutcome(
+                outcome='selected', reason_code='low_confidence_fallback',
+                previous_profile=previous, suggested_profile=DEFAULT_PROFILE,
+                confidence=conf, flags=flags, prerequisites=prereqs)
+        return PreselectOutcome(
+            outcome='failed', reason_code='fallback_unavailable',
+            previous_profile=previous, suggested_profile=None,
+            confidence=conf, flags=flags, prerequisites=prereqs)
+
+    suggested = profile_for(task_class, profiles)
+    if suggested is None:
+        return PreselectOutcome(
+            outcome='failed', reason_code='profile_unavailable',
+            previous_profile=previous, suggested_profile=None,
+            confidence=conf, flags=flags, prerequisites=prereqs)
+
+    if previous == suggested:
+        return PreselectOutcome(
+            outcome='retained', reason_code='already_selected',
+            previous_profile=previous, suggested_profile=suggested,
+            confidence=conf, flags=flags, prerequisites=prereqs)
+
+    return PreselectOutcome(
+        outcome='selected', reason_code='task_profile_match',
+        previous_profile=previous, suggested_profile=suggested,
+        confidence=conf, flags=flags, prerequisites=prereqs)
+
+
+def outcome_for_request(body: dict, cfg: dict, profiles: list,
+                       previous_profile: str | None = None) -> PreselectOutcome | None:
+    """Request-level preselect outcome: explicit/manual, existing-chat, disabled.
+
+    Manual explicit selection wins before any gate. Existing chats and
+    disabled gates are no-op decisions that never claim application. A
+    request that is eligible for a Jev judgment returns ``None`` to signal
+    "call run_outcome()" rather than inventing a decision.
+    """
+    if not isinstance(body, dict):
+        return PreselectOutcome(
+            outcome='no-op', reason_code='no_request',
+            previous_profile=previous_profile or None, suggested_profile=None,
+            confidence=None, flags=_flags(cfg), prerequisites=_prereqs(cfg))
+    explicit = body.get('agent_profile') or None
+    if body.get('context_id'):
+        return PreselectOutcome(
+            outcome='no-op', reason_code='existing_chat',
+            previous_profile=previous_profile or None, suggested_profile=None,
+            confidence=None, flags=_flags(cfg), prerequisites=_prereqs(cfg))
+    if explicit:
+        return PreselectOutcome(
+            outcome='selected', reason_code='manual_profile',
+            previous_profile=previous_profile or None, suggested_profile=explicit,
+            confidence=None, flags=_flags(cfg), prerequisites=_prereqs(cfg))
+    if not bool(cfg.get('enabled')):
+        return PreselectOutcome(
+            outcome='no-op', reason_code='plugin_disabled',
+            previous_profile=previous_profile or None, suggested_profile=None,
+            confidence=None, flags=_flags(cfg), prerequisites=_prereqs(cfg))
+    if not bool(cfg.get('chat_preselect')):
+        return PreselectOutcome(
+            outcome='no-op', reason_code='chat_preselect_disabled',
+            previous_profile=previous_profile or None, suggested_profile=None,
+            confidence=None, flags=_flags(cfg), prerequisites=_prereqs(cfg))
+    return None
 
 
 def should_preselect(cfg: dict) -> bool:
@@ -123,3 +285,45 @@ async def run(message: str, cfg: dict, query_fn, client, model: str,
     except (TypeError, ValueError):
         conf = 0.0
     return decide(choice, conf, profiles, cfg)
+
+
+async def run_outcome(message: str, cfg: dict, query_fn, client, model: str,
+                      profiles: list, budget: float,
+                      previous_profile: str | None = None) -> PreselectOutcome:
+    """Additive outcome-record variant of `run`.
+
+    Returns a `PreselectOutcome` that distinguishes selected/retained/failed
+    and marks query errors/timeouts/malformed responses explicitly. It never
+    claims the profile was applied or that a subordinate executed.
+    """
+    flags = _flags(cfg)
+    prereqs = _prereqs(cfg)
+    previous = previous_profile or None
+    def _fallback_outcome(reason_code: str) -> PreselectOutcome:
+        if DEFAULT_PROFILE in (profiles or []):
+            return PreselectOutcome(
+                outcome='selected', reason_code=reason_code,
+                previous_profile=previous, suggested_profile=DEFAULT_PROFILE,
+                confidence=None, flags=flags, prerequisites=prereqs)
+        return PreselectOutcome(
+            outcome='failed', reason_code='fallback_unavailable',
+            previous_profile=previous, suggested_profile=None,
+            confidence=None, flags=flags, prerequisites=prereqs)
+
+    try:
+        timeout = max(float(budget or 0), 0.1)
+        result = await asyncio.wait_for(
+            query_fn(client, {'message': message}, _questions(), model),
+            timeout=timeout)
+    except asyncio.TimeoutError:
+        return _fallback_outcome('query_timeout')
+    except Exception:
+        return _fallback_outcome('query_error')
+    answers = (result or {}).get('answers') or {}
+    tc = answers.get('task_class')
+    if not isinstance(tc, dict) or not isinstance(tc.get('choice'), str) \
+            or not tc.get('choice').strip():
+        return _fallback_outcome('malformed_response')
+    choice = tc.get('choice')
+    conf = _confidence_or_none(tc.get('confidence'))
+    return decide_outcome(choice, conf, profiles, cfg, previous_profile=previous)

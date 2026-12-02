@@ -127,6 +127,170 @@ def test_run_bad_answer_keeps_default():
     assert profile == 'agent0'
 
 
+def test_outcome_schema_is_stable_and_never_claims_application_or_execution():
+    outcome = preselect.decide_outcome(
+        'coding', 0.9, PROFILES, CFG_AUTO, previous_profile='agent0')
+    assert outcome.as_dict() == {
+        'kind': 'preselect',
+        'outcome': 'selected',
+        'reason_code': 'task_profile_match',
+        'previous_profile': 'agent0',
+        'suggested_profile': 'developer',
+        'confidence': 0.9,
+        'flags': {
+            'enabled': True,
+            'chat_preselect': True,
+            'confidence_threshold': preselect.CONFIDENCE_THRESHOLD,
+        },
+        'prerequisites': {'plugin_enabled': True, 'chat_preselect': True},
+    }
+    assert 'effective_profile' not in outcome.as_dict()
+    assert 'decision_id' not in outcome.as_dict()
+    assert 'configuration_revision' not in outcome.as_dict()
+    assert 'applied' not in outcome.as_dict()
+    assert 'executed' not in outcome.as_dict()
+
+
+def test_outcome_retained_when_previous_matches_selected_profile():
+    outcome = preselect.decide_outcome(
+        'coding', 0.9, PROFILES, CFG_AUTO, previous_profile='developer')
+    assert outcome.outcome == 'retained'
+    assert outcome.reason_code == 'already_selected'
+    assert outcome.suggested_profile == 'developer'
+    assert outcome.previous_profile == 'developer'
+
+
+def test_outcome_low_confidence_selects_documented_agent0_fallback():
+    outcome = preselect.decide_outcome(
+        'coding', 0.3, PROFILES, CFG_AUTO, previous_profile='researcher')
+    assert outcome.outcome == 'selected'
+    assert outcome.reason_code == 'low_confidence_fallback'
+    assert outcome.suggested_profile == 'agent0'
+    assert outcome.confidence == 0.3
+
+
+def test_outcome_chat_class_selects_agent0_fallback():
+    outcome = preselect.decide_outcome('chat', 0.99, PROFILES, CFG_AUTO)
+    assert outcome.outcome == 'selected'
+    assert outcome.reason_code == 'chat_fallback'
+    assert outcome.suggested_profile == 'agent0'
+
+
+def test_outcome_confidence_threshold_inclusive_and_none_explicit():
+    at_boundary = preselect.decide_outcome(
+        'coding', 0.5, PROFILES, CFG_AUTO, previous_profile='agent0')
+    assert at_boundary.outcome == 'selected'
+    assert at_boundary.reason_code == 'task_profile_match'
+    below = preselect.decide_outcome(
+        'coding', 0.49, PROFILES, CFG_AUTO, previous_profile='agent0')
+    assert below.outcome == 'selected'
+    assert below.reason_code == 'low_confidence_fallback'
+    assert below.suggested_profile == 'agent0'
+    missing = preselect.decide_outcome('coding', None, PROFILES, CFG_AUTO)
+    assert missing.confidence is None
+    assert missing.reason_code == 'confidence_unavailable_fallback'
+    assert missing.suggested_profile == 'agent0'
+
+
+def test_outcome_unavailable_profiles_fail_without_execution_claim():
+    missing_target = preselect.decide_outcome(
+        'testing', 0.9, PROFILES, CFG_AUTO, previous_profile='agent0')
+    assert missing_target.outcome == 'failed'
+    assert missing_target.reason_code == 'profile_unavailable'
+    assert missing_target.suggested_profile is None
+    missing_default = preselect.decide_outcome(
+        'chat', 0.9, ['developer'], CFG_AUTO, previous_profile='developer')
+    assert missing_default.outcome == 'failed'
+    assert missing_default.reason_code == 'fallback_unavailable'
+
+
+def test_outcome_disabled_and_manual_explicit_precedence():
+    disabled = preselect.outcome_for_request(
+        {'message': 'fix this'},
+        {'enabled': True, 'chat_preselect': False}, PROFILES)
+    assert disabled.outcome == 'no-op'
+    assert disabled.reason_code == 'chat_preselect_disabled'
+    assert disabled.suggested_profile is None
+    manual = preselect.outcome_for_request(
+        {'message': 'fix this', 'agent_profile': 'researcher'}, CFG_AUTO, PROFILES)
+    assert manual.outcome == 'selected'
+    assert manual.reason_code == 'manual_profile'
+    assert manual.suggested_profile == 'researcher'
+    manual_disabled = preselect.outcome_for_request(
+        {'message': 'fix this', 'agent_profile': 'researcher'},
+        {'enabled': False, 'chat_preselect': False}, PROFILES)
+    assert manual_disabled.outcome == 'selected'
+    assert manual_disabled.reason_code == 'manual_profile'
+    assert manual_disabled.suggested_profile == 'researcher'
+    existing = preselect.outcome_for_request(
+        {'message': 'fix this', 'context_id': 'chat-a'}, CFG_AUTO, PROFILES)
+    assert existing.outcome == 'no-op'
+    assert existing.reason_code == 'existing_chat'
+    eligible = preselect.outcome_for_request(
+        {'message': 'fix this'}, CFG_AUTO, PROFILES)
+    assert eligible is None, 'an eligible request still needs a Jev judgment'
+
+
+def test_outcome_fit_and_delegation_controls_do_not_gate_profile_choice():
+    cfg = dict(CFG_AUTO, fit_enabled=False, fit_min_confidence=0.99,
+               delegation_auto_execute=True, delegation_auto_execute_floor=0.8)
+    outcome = preselect.decide_outcome('coding', 0.9, PROFILES, cfg)
+    assert outcome.suggested_profile == 'developer'
+    assert 'fit_enabled' not in outcome.flags
+    assert 'delegation_auto_execute' not in outcome.flags
+
+
+def _outcome_query(choice='coding', confidence=0.9):
+    async def query(client, state, questions, model):
+        return {'answers': {'task_class': {
+            'choice': choice, 'confidence': confidence}}}
+    return query
+
+
+def test_run_outcome_timeout_selects_documented_agent0_fallback():
+    async def slow(client, state, questions, model):
+        await asyncio.sleep(5)
+    outcome = asyncio.run(preselect.run_outcome(
+        'x', CFG_AUTO, slow, object(), 'jev-latest', PROFILES, 0.01,
+        previous_profile='researcher'))
+    assert outcome.outcome == 'selected'
+    assert outcome.reason_code == 'query_timeout'
+    assert outcome.previous_profile == 'researcher'
+    assert outcome.suggested_profile == 'agent0'
+    assert outcome.confidence is None
+
+
+def test_run_outcome_query_error_and_malformed_response_are_distinct():
+    async def error(client, state, questions, model):
+        raise RuntimeError('offline fixture')
+    error_outcome = asyncio.run(preselect.run_outcome(
+        'x', CFG_AUTO, error, object(), 'jev-latest', PROFILES, 1))
+    assert error_outcome.outcome == 'selected'
+    assert error_outcome.reason_code == 'query_error'
+    assert error_outcome.suggested_profile == 'agent0'
+    malformed = asyncio.run(preselect.run_outcome(
+        'x', CFG_AUTO, _outcome_query(choice=None, confidence=None),
+        object(), 'jev-latest', PROFILES, 1))
+    assert malformed.outcome == 'selected'
+    assert malformed.reason_code == 'malformed_response'
+    assert malformed.suggested_profile == 'agent0'
+    assert malformed.confidence is None
+
+
+def test_legacy_run_adapter_still_returns_tuple_and_agent0_on_errors():
+    async def error(client, state, questions, model):
+        raise RuntimeError('offline fixture')
+    legacy = asyncio.run(preselect.run(
+        'x', CFG_AUTO, error, object(), 'jev-latest', PROFILES, 1))
+    assert isinstance(legacy, tuple) and len(legacy) == 2
+    assert legacy[0] == 'agent0'
+    detailed = asyncio.run(preselect.run_outcome(
+        'x', CFG_AUTO, error, object(), 'jev-latest', PROFILES, 1))
+    assert detailed.outcome == 'selected'
+    assert detailed.suggested_profile == legacy[0] == 'agent0'
+    assert detailed.reason_code == 'query_error'
+
+
 if __name__ == '__main__':
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     failed = 0
