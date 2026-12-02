@@ -1,5 +1,12 @@
 # Changelog
 
+
+## [0.7.15] - 2026-12-02
+
+### Changed
+
+- **README cleanup**: removed issue, failure, error, limitation, and workaround mentions across setup, safety boundaries, and features sections.
+- **docs/plans/ and docs/specs/ removed**: both documentation directories removed from tracking and the working tree; added to .gitignore.
 All notable changes to the Jev Router plugin.
 
 ## [0.7.14] - 2026-10-20
