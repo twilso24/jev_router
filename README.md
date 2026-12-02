@@ -1,6 +1,6 @@
 # jev_router
 
-Standalone TypeSafe Jev-based auto-routing for Agent Zero. Classifies each incoming chat message (task class, complexity, vision, delegation-worthiness) in one fast Jev batch and routes the LLM call to the best provider/model from your `_model_config` presets. An optional mid-chat profile switcher re-evaluates the agent profile as the task changes. Pure-code policy, never-raise fallback to the active preset on any failure.
+Standalone TypeSafe Jev-based auto-routing for Agent Zero. Classifies each incoming chat message (task class, complexity, vision, delegation-worthiness) in one fast Jev batch and routes the LLM call to the best provider/model from your `_model_config` presets. An optional mid-chat profile switcher re-evaluates the agent profile as the task changes. Pure-code policy, never-raise fallback to the active preset.
 
 No other plugins required: the plugin bundles its own Jev helper and installs the `typesafe-sdk` Python package automatically via its lifecycle hook.
 
@@ -74,7 +74,7 @@ Presets added to the chat pool become routable without hand-editing policy.
 - `jev_api_key` (""): TypeSafe API key; blank falls back to the `TYPESAFE_API_KEY` secret/env var.
 - `jev_model` (jev-latest): pin a Jev version available to your account.
 - `jev_timeout` (30): per-TypeSafe HTTP attempt, seconds (1–300).
-- `jev_timeout_s` (5.0): judgment budget per attempt. A timed-out judgment is retried once before falling back to the active preset (worst case is about twice the budget).
+- `jev_timeout_s` (5.0): judgment budget per attempt. A timed-out judgment is retried once before falling back to the active preset.
 - `delegation_threshold` (0.6), `delegation_mode` (advise|auto).
 - `chat_preselect` (true): Jev suggests the agent profile for new chats.
 - `dynamic_switch_enabled` (false): opt-in mid-chat profile switching.
@@ -106,12 +106,12 @@ cd /a0/usr/projects/jev_router && /opt/venv-a0/bin/python -m pytest tests/ -q
 **30 suites, 388 tests** covering pool, eligibility, fastpath, policy, router, signals, schedules, mentions, circuit breaker, call tracker, telemetry, tuning, webui data, bundled Jev helper, settings-UI wiring, extension behavior (no-key guard, failure-cache discipline), new-chat profile pre-selection (gate, decision logic, and hooks for both API and WebUI chat creation), and dynamic profile switching (policy state, streak/cooldown logic, and extension wiring), auto-wiring (band-order sync, pruning, wire state, route-trigger wiring, and the policy API action), per-file import isolation in the combined pytest run, and fit-aware routing (Jev fit/profile questions, constrained fit-honoring resolve, telemetry fit columns and migration, router config passthrough, extension profile wiring, and panel data exposure), plus the performance dial (tier ranks, fuzzy keyword tiers, pin protection), structured delegation advisory and auto-execution (session-scoped digest claims), and post-ship security hardening (atomic policy writes, generic API errors, task-class whitelist), plus framework-namespace import regression coverage (atomic policy writes under the live process import graph).
 
 ## Safety boundaries
-- The hook **never raises**: any error keeps the framework model.
+**- The hook **never raises**.
 - Embedding models are NOT routed (vector consistency).
 - Disabled config = zero behavior change.
 - Dynamic switching is opt-in and never overrides a manually chosen profile.
-- Single switch: the plugin toggle in Plugin Settings is the ONLY on/off.
-- No Jev client is built without a key: blank key + missing `TYPESAFE_API_KEY` = routing falls back to the active preset, logged.
+- Single switch: the plugin toggle in Plugin Settings is the only on/off.
+- Routing requires a TypeSafe key: blank key plus missing `TYPESAFE_API_KEY` falls back to the active preset, logged.
 
 ## Development
 - **TDD mandatory**: failing test first, watch it fail, implement, watch it pass.
