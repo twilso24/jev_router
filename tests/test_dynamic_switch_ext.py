@@ -569,3 +569,35 @@ def test_dynamic_no_id_fallback_is_explicitly_best_effort():
     assert len(events) == 1, msgs
     assert events[0]['delivery_identity_source'] == 'context_text_fallback'
     assert events[0]['deduplication_scope'] == 'best_effort_context_text'
+
+
+def test_nonqualifying_judgment_breaks_pending_switch(monkeypatch):
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    from usr.plugins.jev_router.helpers import dynamic_switch as ds
+    from usr.plugins.jev_router.helpers import jev
+    state_key = 'jev_dynamic_switch_state'
+    state = ds.new_state()
+    state.update(last_switch_profile='researcher', last_switch_time=123.0)
+    ctx.set_data(state_key, state)
+    judgments = iter([('coding', 0.9), ('other', 0.9), ('coding', 0.9), ('coding', 0.9)])
+
+    async def query(*args, **kwargs):
+        choice, confidence = next(judgments)
+        return {'answers': {'task_class': {'choice': choice, 'confidence': confidence}}}
+
+    monkeypatch.setattr(jev, 'query', query)
+    _run(ext, 'Refactor the application configuration module')
+    assert ctx.get_data(state_key)['streak'] == 1
+    _run(ext, 'Summarize my feedback about this conversation')
+    assert ctx.get_data(state_key)['streak'] == 0
+    assert ctx.get_data(state_key)['last_switch_profile'] == 'researcher'
+    assert ctx.get_data(state_key)['last_switch_time'] == 123.0
+    _run(ext, 'Implement the requested parser changes in the repository')
+    assert agent.config.profile == 'agent0'
+    assert ctx.get_data(state_key)['streak'] == 1
+    assert not calls['initialize']
+    _run(ext, 'Add integration coverage for the updated parser')
+    assert ctx.agent0.config.profile == 'developer'
+    assert len(calls['initialize']) == 1

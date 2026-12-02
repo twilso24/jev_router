@@ -406,6 +406,7 @@ class JevRouteChatCall(Extension):
 
             entries = _pool_entries()
             fingerprint = pool_mod.pool_fingerprint(entries)
+            policy_path = PLUGIN_ROOT / 'routing-policy.yaml'
             # Auto-wire: re-sync band orders with the live pool on every
             # chat-model call. The sync itself only writes on real changes
             # (adds/prunes), retries are cheap, and running every turn heals
@@ -415,7 +416,7 @@ class JevRouteChatCall(Extension):
             try:
                 from usr.plugins.jev_router.helpers import auto_wire
                 auto_wire.sync_band_orders(
-                    PLUGIN_ROOT / 'routing-policy.yaml',
+                    policy_path,
                     [e.preset_name for e in entries],
                     PLUGIN_ROOT / 'wire-state.json')
             except Exception as exc:
@@ -437,9 +438,17 @@ class JevRouteChatCall(Extension):
             jev_model_key = str(cfg.get('jev_model') or 'jev-latest').strip()
             if not jev_model_key:
                 jev_model_key = 'jev-latest'
-            cache_key = f'{digest}:{fingerprint}:{sess_sig}:{agent_profile}:{jev_model_key}:{obs_key}'
-            cache_key = f'{session_id}:{cache_key}'
-            cached = DECISION_CACHE.get(cache_key)
+            # Auto-wiring can change the policy. Fingerprint the file it leaves
+            # behind, and skip the cache if we cannot establish its revision.
+            cache_key = None
+            try:
+                policy_revision = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+            except OSError:
+                pass
+            else:
+                cache_key = (f'{session_id}:{digest}:{fingerprint}:{sess_sig}:'
+                             f'{agent_profile}:{jev_model_key}:{obs_key}:{policy_revision}')
+            cached = DECISION_CACHE.get(cache_key) if cache_key is not None else None
             if cached is not None:
                 entry, reason = cached
                 _dbg(f'cache_hit key={cache_key[:32]}... entry={entry is not None} reason_len={len(reason) if reason else 0}')
@@ -459,20 +468,16 @@ class JevRouteChatCall(Extension):
                     call_data['model'] = _prepare_routed_model(
                         self, cached_result, fallback_from_preset=None)
                 return
-            else:
+            elif cache_key is not None:
                 _dbg(f'cache_miss key={cache_key[:32]}...')
 
             advice_pending = {'text': None}
 
-            # Read observability settings from plugin config
-            obs_fallback = cfg.get('obs_fallback_enabled', True)
-            obs_session = cfg.get('obs_session_enabled', True)
-            obs_shadow = cfg.get('obs_shadow_enabled', True)
             attachments = ['image'] if msg_mod.has_image_parts(msgs) else []
             result = await router_mod.route(
                 cfg=cfg,
                 entries=entries,
-                policy_path=PLUGIN_ROOT / 'routing-policy.yaml',
+                policy_path=policy_path,
                 message=text,
                 attachments=attachments,
                 query_fn=_jev_query_fn,
@@ -496,15 +501,16 @@ class JevRouteChatCall(Extension):
                     self, result, fallback_from_preset=fallback_preset)
                 # Cache successful judgments only: fallbacks (Jev failure,
                 # empty pool, compromise) must retry on the next message.
-                if len(DECISION_CACHE) >= DECISION_CACHE_MAX:
-                    DECISION_CACHE.pop(next(iter(DECISION_CACHE)))
-                # Cache the resolved identity, not the router's possibly stale
-                # entry: a cache hit rebuilds the model from this value.
-                resolved = (_actual_entry(result.model, routed_entry)
-                            if routed_entry is not None else None)
-                DECISION_CACHE[cache_key] = (
-                    resolved if resolved is not None else result.model,
-                    result.reason)
+                if cache_key is not None:
+                    if len(DECISION_CACHE) >= DECISION_CACHE_MAX:
+                        DECISION_CACHE.pop(next(iter(DECISION_CACHE)))
+                    # Cache the resolved identity, not the router's possibly stale
+                    # entry: a cache hit rebuilds the model from this value.
+                    resolved = (_actual_entry(result.model, routed_entry)
+                                if routed_entry is not None else None)
+                    DECISION_CACHE[cache_key] = (
+                        resolved if resolved is not None else result.model,
+                        result.reason)
             else:
                 # keep-model fallback: still track the framework model's
                 # real outcomes (telemetry + breaker feedback)

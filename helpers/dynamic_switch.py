@@ -266,6 +266,8 @@ def evaluate_state(state: dict, task_class: str, profile: str | None,
                                    confidence=None, flags=flags, prerequisites=prereqs,
                                    streak=int(stored_streak or 0), cooldown_blocked=False,
                                    next_state=dict(state))
+    # A nonqualifying judgment breaks only the pending streak, not cooldown.
+    reset_state = {**state, 'streak': 0}
     if conf is None:
         flags['threshold_met'] = False
         return DynamicSwitchOutcome(outcome='retained',
@@ -273,9 +275,9 @@ def evaluate_state(state: dict, task_class: str, profile: str | None,
                                    previous_profile=previous,
                                    suggested_profile=target or None,
                                    confidence=None, flags=flags, prerequisites=prereqs,
-                                   streak=int(state.get('streak') or 0),
+                                   streak=0,
                                    cooldown_blocked=False,
-                                   next_state=dict(state))
+                                   next_state=reset_state)
     threshold = flags['threshold']
     if conf < threshold:
         flags['threshold_met'] = False
@@ -284,26 +286,26 @@ def evaluate_state(state: dict, task_class: str, profile: str | None,
                                    previous_profile=previous,
                                    suggested_profile=target or None,
                                    confidence=conf, flags=flags, prerequisites=prereqs,
-                                   streak=int(state.get('streak') or 0),
+                                   streak=0,
                                    cooldown_blocked=False,
-                                   next_state=dict(state))
+                                   next_state=reset_state)
     flags['threshold_met'] = True
 
     if target and profiles is not None and target not in profiles:
         return DynamicSwitchOutcome(outcome='failed', reason_code='profile_unavailable',
                                    previous_profile=previous, suggested_profile=None,
                                    confidence=conf, flags=flags, prerequisites=prereqs,
-                                   streak=int(state.get('streak') or 0),
+                                   streak=0,
                                    cooldown_blocked=False,
-                                   next_state=dict(state))
+                                   next_state=reset_state)
     if not target:
         return DynamicSwitchOutcome(outcome='retained',
                                    reason_code='no_profile_match',
                                    previous_profile=previous, suggested_profile=None,
                                    confidence=conf, flags=flags, prerequisites=prereqs,
-                                   streak=int(state.get('streak') or 0),
+                                   streak=0,
                                    cooldown_blocked=False,
-                                   next_state=dict(state))
+                                   next_state=reset_state)
     if profiles is not None:
         prereqs['profile_available'] = True
 

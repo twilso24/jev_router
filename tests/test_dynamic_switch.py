@@ -370,3 +370,46 @@ if __name__ == '__main__':
             print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
     print(f'--- {len(tests) - failed}/{len(tests)} passed')
     sys.exit(1 if failed else 0)
+
+
+def test_streak_resets_on_below_threshold_judgment():
+    """A below-threshold judgment must break the consecutive streak."""
+    state = dynamic_switch.new_state()
+    # First coding judgment (streak becomes 1)
+    state = dynamic_switch.record_match(state, 'coding', 'developer', 0.9)
+    assert state['streak'] == 1
+    # Below-threshold coding judgment should reset streak to 0
+    d = dynamic_switch.evaluate_state(
+        state, 'coding', 'developer', 0.4, current_profile='agent0', cfg=CFG_AUTO)
+    assert d.outcome == 'retained'
+    assert d.reason_code == 'confidence_below_threshold'
+    assert d.next_state['streak'] == 0, 'streak must reset on non-qualifying judgment'
+    assert d.next_state['task_class'] == 'coding'
+
+
+def test_streak_resets_on_no_profile_match():
+    """A no-profile-match judgment must break the consecutive streak."""
+    state = dynamic_switch.new_state()
+    state = dynamic_switch.record_match(state, 'coding', 'developer', 0.9)
+    assert state['streak'] == 1
+    # A task class with no matching profile should reset streak
+    d = dynamic_switch.evaluate_state(
+        state, 'creative', None, 0.9, current_profile='agent0', cfg=CFG_AUTO,
+        profiles=PROFILES)
+    assert d.outcome == 'retained'
+    assert d.reason_code == 'no_profile_match'
+    assert d.next_state['streak'] == 0, 'streak must reset on non-qualifying judgment'
+
+
+def test_intervening_nonmatch_prevents_switch():
+    """coding -> below-threshold coding -> coding must NOT trigger switch."""
+    state = dynamic_switch.new_state()
+    state = dynamic_switch.record_match(state, 'coding', 'developer', 0.9)
+    d1 = dynamic_switch.evaluate_state(
+        state, 'coding', 'developer', 0.4, current_profile='agent0', cfg=CFG_AUTO)
+    assert d1.outcome == 'retained'
+    state = d1.next_state
+    d2 = dynamic_switch.evaluate_state(
+        state, 'coding', 'developer', 0.9, current_profile='agent0', cfg=CFG_AUTO)
+    assert d2.outcome == 'retained', 'intervening nonmatch breaks streak, no switch'
+    assert d2.reason_code == 'consecutive_incomplete'

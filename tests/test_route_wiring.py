@@ -948,3 +948,42 @@ def test_cache_hit_skips_jev_query_but_preserves_instrumentation(monkeypatch):
     _run(ext)
     assert len(route_calls) == 1, 'cache hit must not call router.route again'
 
+
+def test_cache_invalidated_by_policy_revision(monkeypatch, tmp_path):
+    from usr.plugins.jev_router import helpers as plugin_helpers
+    from usr.plugins.jev_router.helpers import router
+    from usr.plugins.jev_router.helpers.pool import PoolEntry
+
+    ext_mod = _load_ext('fixed-pool', [])
+    ext = _make_ext(ext_mod, {'enabled': True})
+    entries = [PoolEntry('First', 'chat', 'venice', 'first'),
+               PoolEntry('Second', 'chat', 'openrouter', 'second')]
+    ext_mod.PLUGIN_ROOT = tmp_path
+    ext_mod._pool_entries = lambda: entries
+    ext_mod._make_model_factory = lambda _: lambda entry: entry.preset_name
+    ext._telemetry_path = lambda: None
+    monkeypatch.setattr(router.breaker_mod, 'excluded_providers', lambda _: [])
+    monkeypatch.setattr(plugin_helpers, 'messages', router.messages_mod)
+    calls = []
+
+    async def route(**kwargs):
+        calls.append(kwargs['message'])
+        return await router.route(**kwargs)
+
+    wrapper = sys.modules['usr.plugins.jev_router.helpers.router']
+    wrapper.route = route
+    monkeypatch.setattr(plugin_helpers, 'router', wrapper)
+
+    def run():
+        turn = {'model': 'ORIGINAL', 'messages': [SimpleNamespace(type='human', content='hi')]}
+        asyncio.run(ext.execute(call_data=turn))
+        return turn['model']
+
+    policy = tmp_path / 'routing-policy.yaml'
+    baseline = 'auto_tune: false\nband_orders:\n  light: [First, Second]\n'
+    policy.write_text(baseline)
+    assert run() == run() == 'First'
+    assert calls == ['hi']
+    policy.write_text(baseline + 'provider_rules:\n  exclude: [venice]\n')
+    assert run() == run() == 'Second'
+    assert calls == ['hi', 'hi']
