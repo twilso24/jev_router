@@ -72,7 +72,7 @@ def _record_safe(db_path: Path, decision, sig, digest,
             conn.close()
         return None
     except Exception as exc:  # telemetry must never break routing
-        return f'telemetry error: {exc}'
+        return type(exc).__name__
 
 
 def _breaker_cfg(cfg: dict) -> tuple:
@@ -106,9 +106,30 @@ async def route(
     obs_shadow: bool = True,
 ) -> RouteResult:
     digest = _digest(message or '')
+
+    def record(decision, sig, **kwargs):
+        if telemetry_path is None:
+            return
+        error = _record_safe(telemetry_path, decision, sig, digest,
+                             session_id=session_id, **kwargs)
+        if error is not None:
+            signals_mod._dbg('decision_observability write=failed error_type=' + error)
+
     try:
         if not cfg.get('enabled', False):
             return RouteResult(None, 'jev_router disabled', False)
+
+        switches = {'obs_fallback': obs_fallback, 'obs_session': obs_session,
+                    'obs_shadow': obs_shadow}
+        for name, value in switches.items():
+            if not isinstance(value, bool):
+                signals_mod._dbg(f'decision_observability invalid {name}; using default=true')
+        fallback, session, shadow = (value is not False for value in switches.values())
+        # No routing path produces a second, independent prediction.
+        signals_mod._dbg(
+            f'decision_observability fallback_enabled={fallback} '
+            f'session_view={"enabled" if session else "disabled"} '
+            f'shadow_enabled={shadow} shadow=unavailable')
 
         pol = eligibility.load_policy(policy_path)
         band_orders = policy_mod.load_band_orders(policy_path)
@@ -198,6 +219,7 @@ async def route(
             decision = policy_mod.resolve(pseudo, pool_entries, band_orders=band_orders, honor_fit=fit_enabled, fit_min_confidence=fit_min_conf)
             decision.reason += sched_tag + mention_tag + breaker_tag + auto_tag
             if decision.entry is None:
+                record(decision, pseudo)
                 return RouteResult(
                     None, f'fast-path: {decision.reason}', True,
                     rule=decision.rule, reason_human=decision.reason_human,
@@ -211,17 +233,16 @@ async def route(
                     decision.entry.provider, threshold=thr,
                     cooldown_hours=cd)
                 lmt_mod.record_call_outcome(decision.entry.provider, call_start_ts, False, str(exc))
-                return RouteResult(
-                    None,
-                    f'fast-path: model factory failed ({exc}); keeping model',
-                    True)
+                reason = f'fast-path: model factory failed ({exc}); keeping model'
+                record(policy_mod.Decision(None, decision.band, reason, rule='fallback'), pseudo)
+                return RouteResult(None, reason, True,
+                                   intended_preset=decision.entry.preset_name)
             lmt_mod.record_call_outcome(decision.entry.provider, call_start_ts, True, None)
-            if telemetry_path is not None:
-                _record_safe(telemetry_path, decision, pseudo, digest, session_id=session_id)
+            record(decision, pseudo)
             return RouteResult(
                 model, f'fast-path: trivial message; {decision.reason}', False,
                 rule=decision.rule, reason_human=decision.reason_human,
-                band=decision.band)
+                band=decision.band, entry=decision.entry)
 
         # Full path: Jev batch.
         sig = await signals_mod.judge(
@@ -241,8 +262,7 @@ async def route(
                 rule='fallback',
                 reason_human='Jev judgment unavailable; '
                              'keeping the active preset model')
-            if telemetry_path is not None:
-                _record_safe(telemetry_path, decision, None, digest, session_id=session_id)
+            record(decision, None)
             return RouteResult(None, decision.reason, True,
                                rule=decision.rule,
                                reason_human=decision.reason_human,
@@ -290,10 +310,8 @@ async def route(
                           else 'advised')
 
         if decision.entry is None:
-            if telemetry_path is not None:
-                _record_safe(telemetry_path, decision, sig, digest,
-                             session_id=session_id, delegation=delegation,
-                             auto_exec=auto_exec_fired)
+            record(decision, sig, delegation=delegation,
+                   auto_exec=auto_exec_fired)
             return RouteResult(None, decision.reason, True, advice=advice,
                                rule=decision.rule,
                                reason_human=decision.reason_human,
@@ -308,20 +326,16 @@ async def route(
                 decision.entry.provider, threshold=thr, cooldown_hours=cd)
             lmt_mod.record_call_outcome(decision.entry.provider, call_start_ts, False, str(exc))
             reason = f'model factory failed for {decision.entry.preset_name} ({exc}); keeping model'
-            if telemetry_path is not None:
-                _record_safe(telemetry_path, decision, sig, digest,
-                             session_id=session_id, delegation=delegation,
-                             auto_exec=auto_exec_fired)
+            record(decision, sig, delegation=delegation,
+                   auto_exec=auto_exec_fired)
             return RouteResult(None, reason, True, advice=advice,
                                rule=decision.rule,
                                reason_human=decision.reason_human,
                                intended_preset=decision.entry.preset_name)
         lmt_mod.record_call_outcome(decision.entry.provider, call_start_ts, True, None)
 
-        if telemetry_path is not None:
-            _record_safe(telemetry_path, decision, sig, digest,
-                         session_id=session_id, delegation=delegation,
-                         auto_exec=auto_exec_fired)
+        record(decision, sig, delegation=delegation,
+               auto_exec=auto_exec_fired)
         return RouteResult(model, decision.reason, False, advice=advice,
                            rule=decision.rule,
                            reason_human=decision.reason_human,
@@ -332,8 +346,7 @@ async def route(
         try:
             decision = policy_mod.Decision(
                 None, 'unknown', f'router error: {exc}; keeping model')
-            if telemetry_path is not None:
-                _record_safe(telemetry_path, decision, None, digest, session_id=session_id)
+            record(decision, None)
         except Exception:
             pass
         return RouteResult(None, f'router error: {exc}; keeping model', True,

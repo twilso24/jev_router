@@ -96,6 +96,12 @@ def _wrap_method(model, name: str, inflight: set) -> None:
         # entries, so every entry point reports: conservative, never drops
         if task is not None and task in inflight:
             return await orig(*args, **kwargs)
+        callback = getattr(model, _CB, None)
+        attribution = tuple(getattr(model, attr, default) for attr, default in (
+            (_PROVIDER, ''), (_PRESET, ''), (_FALLBACK, None),
+            (_COLD_START, False), (_COLD_START_MS, None),
+            (_CONTEXT_PRESSURE, False), (_CTX_LENGTH, None), (_ESTIMATED_TOKENS, None),
+        ))
         start = time.time()
         if task is not None:
             inflight.add(task)
@@ -104,30 +110,24 @@ def _wrap_method(model, name: str, inflight: set) -> None:
         try:
             resp = await orig(*args, **kwargs)
         except Exception as exc:
-            _report(model, False, time.time() - start, str(exc), None)
+            _report(callback, attribution, False, time.time() - start, str(exc), None)
             raise
         finally:
             if task is not None:
                 inflight.discard(task)
-        _report(model, True, time.time() - start, None, resp)
+        _report(callback, attribution, True, time.time() - start, None, resp)
         return resp
 
     setattr(model, name, tracked)
 
 
-def _report(model, ok: bool, duration: float, error: str | None,
-            resp=None) -> None:
+def _report(cb, attribution: tuple, ok: bool, duration: float,
+            error: str | None, resp=None) -> None:
     try:
-        cb = getattr(model, _CB, None)
         if not callable(cb):
             return
-        args = [
-            getattr(model, _PROVIDER, ''),
-            getattr(model, _PRESET, ''),
-            ok,
-            duration,
-            error,
-        ]
+        provider, preset, *metadata = attribution
+        args = [provider, preset, ok, duration, error]
         if _accepts_wide(cb):
             usage = {
                 'input_tokens': None, 'output_tokens': None,
@@ -139,15 +139,7 @@ def _report(model, ok: bool, duration: float, error: str | None,
                     usage = usage_fields(resp)
                 except Exception:
                     pass
-            args.extend([
-                usage,
-                getattr(model, _FALLBACK, None),
-                getattr(model, _COLD_START, False),
-                getattr(model, _COLD_START_MS, None),
-                getattr(model, _CONTEXT_PRESSURE, False),
-                getattr(model, _CTX_LENGTH, None),
-                getattr(model, _ESTIMATED_TOKENS, None),
-            ])
+            args.extend([usage, *metadata])
         cb(*args)
     except Exception:
         pass  # observability must never break the call

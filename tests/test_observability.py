@@ -10,6 +10,7 @@ import tempfile
 import types
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
@@ -290,3 +291,198 @@ def _main():
 
 if __name__ == '__main__':
     _main()
+
+
+@pytest.mark.parametrize('legacy', [False, True], ids=['fresh', 'legacy'])
+def test_fallback_switch_only_affects_new_attribution(tmp_path, monkeypatch, legacy):
+    from helpers import circuit_breaker
+    tracker = _tracker()
+    ext_mod = _load_route_hook(monkeypatch, tracker, circuit_breaker)
+    db = tmp_path / 'telemetry.db'
+    if legacy:
+        with sqlite3.connect(db) as raw:
+            raw.executescript('''CREATE TABLE calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                provider TEXT NOT NULL, preset TEXT NOT NULL, ok INTEGER NOT NULL,
+                duration REAL NOT NULL DEFAULT 0, error TEXT, input_tokens INTEGER,
+                output_tokens INTEGER, cost_usd REAL, fallback_from_preset TEXT);
+                INSERT INTO calls (ts, provider, preset, ok, fallback_from_preset)
+                VALUES (1, 'old', 'History', 1, 'OldIntent');''')
+    cfg = {'obs_fallback_enabled': True}
+    ext = SimpleNamespace(_jev_config=lambda: cfg, _telemetry_path=lambda: db)
+    feedback = []
+    monkeypatch.setattr(circuit_breaker, 'record_success',
+                        lambda p: feedback.append((p, True)))
+    monkeypatch.setattr(circuit_breaker, 'record_fail',
+                        lambda p, **kw: feedback.append((p, False)))
+    model = _FakeTurn()
+    model.a0_model_conf = SimpleNamespace(provider='prov', name='Kept')
+    ext_mod._instrument_kept_model(ext, model, 'FirstIntent')
+    wrapper = model.unified_turn
+    asyncio.run(model.unified_turn())
+    cfg['obs_fallback_enabled'] = False
+    ext_mod._instrument_kept_model(ext, model, 'SecondIntent')
+    assert model.unified_turn is wrapper
+    model.behave = 'raise'
+    with pytest.raises(RuntimeError, match='boom'):
+        asyncio.run(model.unified_turn())
+    cfg['obs_fallback_enabled'] = 0  # invalid, not boolean false
+    ext_mod._instrument_kept_model(ext, model, 'ThirdIntent')
+    with pytest.raises(RuntimeError, match='boom'):
+        asyncio.run(model.unified_turn())
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute('SELECT provider, preset, ok, error, fallback_from_preset '
+                            'FROM calls ORDER BY id').fetchall()
+    history = [('old', 'History', 1, None, 'OldIntent')] if legacy else []
+    assert feedback == [('prov', True), ('prov', False), ('prov', False)]
+    assert rows == history + [('prov', 'Kept', 1, None, 'FirstIntent'),
+                              ('prov', 'Kept', 0, 'boom', None),
+                              ('prov', 'Kept', 0, 'boom', 'ThirdIntent')]
+
+
+def _load_route_hook(monkeypatch, tracker, breaker):
+    from helpers import gate, mentions, messages, pool, router, auto_wire
+    name = 'usr.plugins.jev_router.helpers'
+    package = types.ModuleType(name)
+    for key, module in dict(call_tracker=tracker, circuit_breaker=breaker,
+                            telemetry=telemetry, gate=gate, mentions=mentions,
+                            messages=messages, pool=pool, router=router,
+                            auto_wire=auto_wire).items():
+        setattr(package, key, module)
+        monkeypatch.setitem(sys.modules, f'{name}.{key}', module)
+    monkeypatch.setitem(sys.modules, name, package)
+    framework_ext = types.ModuleType('helpers.extension')
+    framework_ext.Extension = object
+    monkeypatch.setitem(sys.modules, 'helpers.extension', framework_ext)
+    path = PLUGIN_ROOT / 'extensions/python/chat_model_call_before/_10_jev_route.py'
+    spec = importlib.util.spec_from_file_location('t6_route_hook', path)
+    ext_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext_mod)
+    return ext_mod
+
+
+def test_callback_checks_switch_at_outcome_boundary(tmp_path, monkeypatch):
+    from helpers import circuit_breaker
+    hook = _load_route_hook(monkeypatch, _tracker(), circuit_breaker)
+    db = tmp_path / 'telemetry.db'
+    cfg = {'obs_fallback_enabled': True}
+    ext = SimpleNamespace(_jev_config=lambda: cfg, _telemetry_path=lambda: db)
+    model = _FakeTurn('raise')
+    entry = SimpleNamespace(provider='prov', preset_name='Fast')
+    trace = []
+    monkeypatch.setattr(hook, '_dbg', trace.append)
+    monkeypatch.setattr(circuit_breaker, 'record_fail', lambda *a, **k: True)
+    hook._instrument(ext, model, entry, 'Power', band='light')
+    cfg['obs_fallback_enabled'] = False
+    with pytest.raises(RuntimeError, match='boom'):
+        asyncio.run(model.unified_turn())
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT ok,error,band,fallback_from_preset FROM calls'
+                            ).fetchall() == [(0, 'boom', 'light', None)]
+    assert any('call_observability' in line and 'suppressed' in line for line in trace)
+
+
+@pytest.mark.parametrize('shadow_switch,expected', [(False, None), (True, 'Independent'),
+                                                    (0, 'Independent')])
+def test_only_boolean_false_suppresses_supplied_shadow_target(tmp_path, shadow_switch, expected):
+    from helpers.policy import Decision
+    db = tmp_path / 'telemetry.db'
+    conn = telemetry.init_db(db)
+    try:
+        telemetry.record_decision(conn, Decision(None, 'light', 'fallback'),
+                                  None, 'digest', session_id='session',
+                                  shadow_target='Independent', obs_shadow=shadow_switch)
+        row = telemetry.last_decisions(conn)[0]
+        assert (row['session_id'], row['reason'], row['shadow_target']) == (
+            'session', 'fallback', expected)
+    finally:
+        conn.close()
+
+
+def test_session_switch_hides_derived_view_without_touching_primary_rows(tmp_path):
+    from helpers.policy import Decision
+    conn = telemetry.init_db(tmp_path / 'telemetry.db')
+    try:
+        telemetry.record_decision(conn, Decision(None, 'light', 'keep'),
+                                  None, 'digest', session_id='session', obs_session=False)
+        before = [tuple(row) for row in telemetry.last_decisions(conn)]
+        disabled = telemetry.session_decision_stats(conn, 'session', obs_session=False)
+        assert disabled['decisions'] == 0
+        for enabled in (True, 0, None):
+            stats = telemetry.session_decision_stats(conn, 'session', obs_session=enabled)
+            assert stats['decisions'] == 1 and stats['fallback_rate'] == 1
+        assert [tuple(row) for row in telemetry.last_decisions(conn)] == before
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize('shadow_switch', [True, False, 'false'])
+def test_route_reports_unavailable_shadow_without_inventing_comparison(
+        tmp_path, monkeypatch, shadow_switch):
+    from helpers import router
+    from helpers.pool import PoolEntry
+    trace = []
+    monkeypatch.setattr(router.signals_mod, '_dbg', trace.append)
+    db = tmp_path / 'telemetry.db'
+    entry = PoolEntry(**_VALID_POOL_ENTRY)
+    result = asyncio.run(router.route(
+        cfg={'enabled': True}, entries=[entry], policy_path=tmp_path / 'policy.yaml',
+        message='hello', attachments=[], query_fn=None, client=None,
+        jev_model='test', model_factory=lambda _: object(), telemetry_path=db,
+        session_id='one', obs_shadow=shadow_switch, obs_session=False))
+    assert result.model is not None
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT session_id,target,shadow_target FROM decisions'
+                            ).fetchall() == [('one', 'X', None)]
+    assert any('decision_observability' in line and 'shadow=unavailable' in line
+               and 'session_view=disabled' in line for line in trace), trace
+    if not isinstance(shadow_switch, bool):
+        assert any('invalid' in line and 'obs_shadow' in line for line in trace)
+
+
+def test_inflight_call_keeps_attribution_when_instrumentation_is_refreshed():
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Model:
+            async def unified_turn(self):
+                started.set()
+                await release.wait()
+                return 'ok'
+
+        model = Model()
+        seen = []
+        ct = _tracker()
+        ct.instrument(model, 'p', 'First', lambda *args: seen.append(('old', args[1])))
+        call = asyncio.create_task(model.unified_turn())
+        await started.wait()
+        ct.instrument(model, 'p', 'Second', lambda *args: seen.append(('new', args[1])))
+        release.set()
+        await call
+        await model.unified_turn()
+        assert seen == [('old', 'First'), ('new', 'Second')]
+
+    asyncio.run(run())
+
+
+def test_decision_db_failure_stays_diagnosable_with_optional_switches_off(tmp_path, monkeypatch):
+    from helpers import router
+    from helpers.pool import PoolEntry
+
+    def fail_open(path):
+        raise sqlite3.OperationalError('private fixture path')
+
+    trace = []
+    monkeypatch.setattr(telemetry, 'init_db', fail_open)
+    monkeypatch.setattr(router.signals_mod, '_dbg', trace.append)
+    model = object()
+    result = asyncio.run(router.route(
+        cfg={'enabled': True}, entries=[PoolEntry(**_VALID_POOL_ENTRY)],
+        policy_path=tmp_path / 'policy.yaml', message='hello', attachments=[],
+        query_fn=None, client=None, jev_model='test', model_factory=lambda _: model,
+        telemetry_path=tmp_path / 'telemetry.db', obs_fallback=False,
+        obs_session=False, obs_shadow=False))
+    assert result.model is model
+    assert any('decision_observability write=failed error_type=OperationalError'
+               in line for line in trace), trace
+    assert not any('private fixture path' in line for line in trace)

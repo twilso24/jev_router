@@ -93,8 +93,9 @@ def record_decision(
     obs_session: bool = True,
     obs_shadow: bool = True,
 ) -> None:
-    # Only record shadow_target if shadow mode is enabled
-    record_shadow = shadow_target if obs_shadow else None
+    # Only explicit boolean false disables a supplied comparison.
+    # Fallback and session switches do not affect primary decision writes.
+    record_shadow = None if obs_shadow is False else shadow_target
     conn.execute(
         'INSERT INTO decisions (ts, msg_digest, task_class, complexity, band, '
         'vision, delegate, target, reason, compromise, session_id, '
@@ -259,13 +260,17 @@ def preset_duration_stats(conn: sqlite3.Connection,
 
 
 def session_decision_stats(conn: sqlite3.Connection, session_id: str,
-                           limit: int = 200) -> dict:
+                           limit: int = 200, *,
+                           obs_session: bool = True) -> dict:
     """Session-level aggregates from the decisions table.
 
     model_switches counts sequential target changes in chronological order.
-    band_dist maps band -> decision count. Missing session returns zeroes."""
+    band_dist maps band -> decision count. Missing sessions and disabled views
+    return zeroes. This flag never changes stored decisions."""
     empty = {'decisions': 0, 'model_switches': 0,
              'fallback_rate': 0.0, 'band_dist': {}}
+    if obs_session is False:
+        return empty
     try:
         cur = conn.execute(
             'SELECT target, band FROM decisions '
