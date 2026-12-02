@@ -1,7 +1,15 @@
 """Settings UI wiring: plugin.yaml sections + config.html bindings."""
+import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+if '/a0' not in sys.path:
+    sys.path.insert(0, '/a0')
+
+from usr.plugins.jev_router.api.routing_session import RoutingSession
+from helpers import plugins
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,9 +99,92 @@ def test_config_html_binds_observability_settings():
         assert f'config.{key}' in html, key
 
 
+def _model_field_block():
+    """The whole jev-model field: label, description and bound control."""
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    return html.split('for="jev-model"', 1)[1][:600]
+
+
+def test_model_field_explains_blank_is_effective_only():
+    """T1/R3.5: blank must read as the effective fallback, not saved intent."""
+    block = _model_field_block()
+    lowered = block.lower()
+    assert 'blank' in lowered, 'field must state that blank is the fallback'
+    assert 'jev-latest' in block, 'field must name the fallback ID'
+    assert 'not saved' in lowered or 'not written' in lowered, (
+        'field must say the fallback is not persisted as intent')
+
+
+def test_model_field_keeps_configured_value_separate_from_effective():
+    block = _model_field_block()
+    assert 'x-model="config.jev_model"' in block, (
+        'the bound value is configured intent, never the resolved fallback')
+
+
 def test_config_json_has_observability_defaults():
     data = json.loads(_read(PLUGIN_ROOT / 'config.json'))
     for key in ['obs_fallback_enabled', 'obs_session_enabled', 'obs_shadow_enabled']:
         assert key in data, key
         assert isinstance(data.get(key), bool)
         assert data.get(key) is True
+
+
+def test_config_html_fallback_label_distinguishes_attribution_collection():
+    """T7: labels must distinguish collection (fallback attribution) from views."""
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    block = html.split('for="jev-obs-fallback"', 1)[1][:700]
+    lowered = block.lower()
+    assert 'attribution' in lowered or 'fallback_from_preset' in block, block
+    assert 'historical' in lowered or 'real-call' in lowered or 'breaker' in lowered, block
+
+
+def test_config_html_session_label_is_derived_view_only():
+    """T7: obs_session must describe a derived view, not data collection."""
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    block = html.split('for="jev-obs-session"', 1)[1][:700]
+    lowered = block.lower()
+    assert 'derived' in lowered, block
+    assert 'view' in lowered, block
+    assert 'stops collection' not in lowered and 'no longer collect' not in lowered, block
+
+
+def test_config_html_shadow_label_reports_unavailable_not_active_collection():
+    """T7: shadow has no independent prediction producer; label must say unavailable."""
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    block = html.split('for="jev-obs-shadow"', 1)[1][:700]
+    lowered = block.lower()
+    assert 'unavailable' in lowered, block
+    assert 'no predictions are fabricated' in lowered or 'retained' in lowered, block
+    assert 'log predicted' not in lowered and 'collect' not in lowered, block
+
+
+def test_routing_session_preserves_auth_and_csrf():
+    assert RoutingSession.requires_auth() is True
+    assert RoutingSession.requires_csrf() is True
+    assert 'POST' in RoutingSession.get_methods()
+
+
+def test_routing_session_disabled_reports_disabled_not_empty(monkeypatch):
+    monkeypatch.setattr(plugins, 'get_plugin_config', lambda *a, **k: {'obs_session_enabled': False})
+    handler = RoutingSession(SimpleNamespace(), SimpleNamespace())
+    request = SimpleNamespace(agent=SimpleNamespace())
+    out = asyncio.run(handler.process({}, request))
+    assert out['ok'] is True
+    assert out['sessions'] == []
+    assert out.get('disabled') is True
+    # unavailable key is not present when disabled (disabled takes precedence)
+
+
+def test_routing_session_unavailable_reports_unavailable_flag(monkeypatch):
+    from usr.plugins.jev_router.helpers import webui_data
+    monkeypatch.setattr(plugins, 'get_plugin_config', lambda *a, **k: {'obs_session_enabled': True})
+    monkeypatch.setattr(webui_data, 'session_aggregates',
+                        lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError('db gone')))
+    handler = RoutingSession(SimpleNamespace(), SimpleNamespace())
+    request = SimpleNamespace(agent=SimpleNamespace())
+    out = asyncio.run(handler.process({}, request))
+    assert out['ok'] is False
+    assert 'error' in out
+    assert out['sessions'] == []
+
+

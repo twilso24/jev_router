@@ -40,7 +40,7 @@
       <details class="jev-advanced">
         <summary>Advanced routing</summary>
       <div class="field">
-        <div class="field-label"><label class="field-title" for="jev-model">Jev model</label><div class="field-description">Use jev-latest, or pin a Jev version available to your account.</div></div>
+        <div class="field-label"><label class="field-title" for="jev-model">Jev model</label><div class="field-description">Leave blank to fall back to <code>jev-latest</code>. A blank field is the effective default only and is not saved as intent; a pinned version is kept exactly as typed and stays distinct from the ID actually used.</div></div>
         <div class="field-control"><input id="jev-model" type="text" x-model="config.jev_model" placeholder="jev-latest" /></div>
       </div>
 
@@ -118,17 +118,17 @@
       <details class="jev-advanced">
         <summary>Observability</summary>
         <div class="field">
-          <div class="field-label"><label class="field-title" for="jev-obs-fallback">Fallback chain tracking</label><div class="field-description">Record which preset was meant to serve a failed call (adds fallback_from_preset to call telemetry).</div></div>
+          <div class="field-label"><label class="field-title" for="jev-obs-fallback">Fallback chain tracking</label><div class="field-description">Records which preset was meant to serve a failed call (adds fallback_from_preset to call telemetry). Breaker feedback and real-call outcomes are always collected.</div></div>
           <div class="field-control"><input id="jev-obs-fallback" type="checkbox" x-model="config.obs_fallback_enabled" /></div>
         </div>
 
         <div class="field">
-          <div class="field-label"><label class="field-title" for="jev-obs-session">Session aggregates</label><div class="field-description">Collect per-session decision counts, model switches, fallback rates, and band distributions.</div></div>
+          <div class="field-label"><label class="field-title" for="jev-obs-session">Session aggregates</label><div class="field-description">Derived view only: per-session decision counts, model switches, fallback rates, and band distributions computed from stored decisions. Does not control data collection.</div></div>
           <div class="field-control"><input id="jev-obs-session" type="checkbox" x-model="config.obs_session_enabled" /></div>
         </div>
 
         <div class="field">
-          <div class="field-label"><label class="field-title" for="jev-obs-shadow">Shadow mode</label><div class="field-description">Log predicted vs actual preset decisions for routing accuracy analysis.</div></div>
+          <div class="field-label"><label class="field-title" for="jev-obs-shadow">Shadow mode</label><div class="field-description">Comparison metadata (shadow_target) is only recorded when an independent prediction is available. Currently no routing path produces a second prediction, so this control is unavailable and retained for compatibility.</div></div>
           <div class="field-control"><input id="jev-obs-shadow" type="checkbox" x-model="config.obs_shadow_enabled" /></div>
         </div>
       </details>

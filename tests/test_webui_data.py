@@ -29,6 +29,9 @@ def _mk_db(td, n=3):
                      f'row {i}', compromise=(i == 0))
         sig = Signals('coding', 0.9, 1.8, 0.05, 0.5)
         tel_mod.record_decision(conn, d, sig, f'd{i}')
+        conn.execute('UPDATE decisions SET session_id = ? WHERE msg_digest = ?',
+                     (f's{i}', f'd{i}'))
+    conn.commit()
     conn.close()
     return db
 
@@ -118,6 +121,37 @@ def test_tuning_report_auto_tune_and_provider_states():
         assert ps['prov1']['tripped'] is False
         assert ps['prov1']['ok'] == 1
         assert ps['prov2']['fail'] == 1
+
+
+
+def test_session_aggregates_empty_db_returns_available_empty():
+    """T7: existing db with no sessions is empty but available, not unavailable."""
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / 't.db'
+        tel_mod.init_db(db).close()
+        s = webui_data.session_aggregates(db, limit=5)
+        assert s['sessions'] == []
+        assert s.get('unavailable') is False
+
+
+def test_session_aggregates_missing_db_reports_unavailable():
+    """T7: missing telemetry database reports unavailable separately from empty."""
+    s = webui_data.session_aggregates(Path('/nonexistent/jev_router_telemetry.db'), limit=5)
+    assert s['sessions'] == []
+    assert s.get('unavailable') is True
+
+
+def test_session_aggregates_preserves_rows_when_available():
+    """T7: enabled view returns stored decision rows unchanged (no new rows fabricated)."""
+    with tempfile.TemporaryDirectory() as td:
+        db = _mk_db(td, 3)
+        s = webui_data.session_aggregates(db, limit=10)
+        assert s.get('unavailable') is False
+        assert len(s['sessions']) == 3
+        ids = {row['session_id'] for row in s['sessions']}
+        assert ids == {'s0', 's1', 's2'}
+
+
 
 
 def test_tuning_report_unwired_and_wire_state():

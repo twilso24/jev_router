@@ -248,11 +248,16 @@ def fallback_chain_stats(db_path: Path, limit: int = 200) -> dict:
 
 
 def session_aggregates(db_path: Path, limit: int = 200) -> dict:
-    """Session-level aggregates from the decisions table."""
+    """Session-level aggregates from the decisions table.
+
+    Returns unavailable=True when the database file does not exist;
+    empty sessions list with unavailable=False when the database exists
+    but contains no sessions. This distinguishes missing storage from
+    an enabled-but-empty view."""
+    if not db_path.exists():
+        return {'sessions': [], 'unavailable': True}
+    conn = tel_mod.init_db(db_path)
     try:
-        if not db_path.exists():
-            raise FileNotFoundError(f'db not found: {db_path}')
-        conn = tel_mod.init_db(db_path)
         cur = conn.execute(
             'SELECT session_id, COUNT(*) as cnt, '
             'SUM(CASE WHEN target IS NULL OR target = "" THEN 1 ELSE 0 END) as fallbacks, '
@@ -262,7 +267,11 @@ def session_aggregates(db_path: Path, limit: int = 200) -> dict:
         rows = cur.fetchall()
         conn.close()
     except Exception:
+        conn.close()
         rows = []
+
+    if not rows:
+        return {'sessions': [], 'unavailable': False}
 
     sessions = []
     for r in rows:
@@ -301,7 +310,7 @@ def session_aggregates(db_path: Path, limit: int = 200) -> dict:
             'band_dist': band_dist,
         })
     
-    return {'sessions': sessions}
+    return {'sessions': sessions, 'unavailable': False}
 
 
 def shadow_mode_stats(db_path: Path, limit: int = 200) -> dict:
