@@ -106,6 +106,18 @@ def build_questions(pool_entries: list | None = None,
     return questions
 
 
+def _quality_floor_met(pool_entries: list) -> bool:
+    """Quality floor: 2+ presets, each with a non-empty description."""
+    entries = list(pool_entries or [])
+    if len(entries) < 2:
+        return False
+    for e in entries:
+        desc = str(getattr(e, 'description', '') or '').strip()
+        if not desc:
+            return False
+    return True
+
+
 def build_state(message: str, attachments: list,
                 pool_entries: list | None = None,
                 agent_profile: str = '') -> dict:
@@ -117,13 +129,17 @@ def build_state(message: str, attachments: list,
         'note': note,
         'agent_profile': str(agent_profile or ''),
     }
-    if pool_entries:
+    # Minimal request: omit candidate metadata by default.
+    # Only include available_models when quality floor holds (2+ presets
+    # each with a description), so redundant candidate metadata never
+    # bloats the request when it adds no routing signal.
+    if _quality_floor_met(pool_entries):
         available = []
         for e in pool_entries:
             row = {'preset': e.preset_name, 'provider': e.provider,
                    'model': e.model, 'vision': bool(e.vision),
                    'ctx_length': e.ctx_length}
-            desc = getattr(e, 'description', '')
+            desc = str(getattr(e, 'description', '') or '').strip()
             if desc:
                 row['description'] = desc
             available.append(row)
@@ -158,10 +174,17 @@ def _parse(result: dict, fit_options: list | None = None) -> Signals | None:
         comp = _num(cx.get('score'))
         vis = _num(vn.get('noul'))
         dele = _num(dw.get('noul'))
-        if conf is None or comp is None or vis is None or dele is None:
+        # Strict answer path: required answers fail closed, optional answers
+        # remain absent when missing. Out-of-range/non-finite values are
+        # invalid.
+        if conf is None or not 0.0 <= conf <= 1.0:
             return None
-        # Optional answers: absent, malformed or out-of-options values fall
-        # back to neutral defaults and never fail the batch.
+        if comp is None or not 0.0 <= comp <= 2.0:
+            return None
+        if vis is None or not 0.0 <= vis <= 1.0:
+            return None
+        if dele is None or not 0.0 <= dele <= 1.0:
+            return None
         fit, fit_conf = None, 0.0
         try:
             fa = answers.get('preset_fit') or {}
@@ -172,14 +195,21 @@ def _parse(result: dict, fit_options: list | None = None) -> Signals | None:
                         and (not opts or choice in opts)):
                     fit = choice
                     c = _num(fa.get('confidence'))
-                    fit_conf = c if c is not None else 0.0
+                    if c is not None and 0.0 <= c <= 1.0:
+                        fit_conf = c
+                    else:
+                        fit_conf = 0.0
         except Exception:
             fit, fit_conf = None, 0.0
         prof = None
         try:
             pa = answers.get('profile_match') or {}
             if isinstance(pa, dict) and pa.get('type') == 'noul':
-                prof = _num(pa.get('noul'))
+                p = _num(pa.get('noul'))
+                if p is not None and 0.0 <= p <= 1.0:
+                    prof = p
+                else:
+                    prof = None
         except Exception:
             prof = None
         return Signals(

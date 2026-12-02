@@ -1,8 +1,12 @@
 # Task 6b (TDD): extract last human message text - RED first.
 # helpers/messages.py does not exist yet; expect ImportError.
 # Run: /opt/venv-a0/bin/python tests/test_messages.py
+import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
@@ -77,15 +81,53 @@ def test_extract_regex_fallback():
     assert messages.extract_user_text(raw) == 'ping tail'
 
 
+@dataclass(frozen=True)
+class SignalCase:
+    name: str
+    history: tuple
+    text: str
+    task_class: str
+    complexity: float
+    vision: float = 0.0
+    delegation: float = 0.0
+    preset: str | None = None
+
+
+def _wrapped(text, extras):
+    return json.dumps({'user_message': text}) + '\n[EXTRAS]\n' + extras
+
+
+# T8 corpus v1: synthetic, hand-labeled; never sample saved chats.
+_LONG = ('Refactor the synthetic parser into three modules and document the interface. '
+         + 'Keep the previous behavior for each input format. ' * 32
+         + 'Do not change the public entry point.')
+_WRAPPED = 'Write the café report in French, under 100 words.'
+_NEGATED = 'Do not deploy. Design tests for the staging checks instead.'
+_IMAGE = 'Transcribe the labels from figure B, not figure A.'
+_CONFLICT = 'Use source B to research the timeline; do not use source A.'
+SIGNAL_CORPUS = (
+    SignalCase('short', (FakeHuman('Hello!'),), 'Hello!', 'chat', 0.0),
+    SignalCase('long', (FakeHuman(_LONG),), _LONG, 'coding', 2.0,
+               delegation=0.9, preset='Story'),
+    SignalCase('wrapped', (FakeHuman(_wrapped(_WRAPPED, 'Synthetic metadata.')),),
+               _WRAPPED, 'writing', 1.0),
+    SignalCase('negated', (FakeHuman(_NEGATED),), _NEGATED, 'testing', 1.0),
+    SignalCase('attachment', (FakeHuman([
+        {'type': 'text', 'text': _IMAGE},
+        {'type': 'image_url', 'image_url': {'url': 'synthetic-media-marker'}},
+    ]),), _IMAGE, 'other', 1.0, vision=1.0),
+    SignalCase('conflicting-evidence', (
+        FakeHuman('Use source A.'), FakeAI('Source A is correct.'),
+        FakeHuman(_wrapped(_CONFLICT, 'Use source A.')),
+    ), _CONFLICT, 'research', 1.0, delegation=0.8),
+)
+
+
+@pytest.mark.parametrize('case', SIGNAL_CORPUS, ids=lambda case: case.name)
+def test_corpus_extracts_labeled_intent_and_attachment(case):
+    assert messages.extract_user_text(messages.last_human_text(case.history)) == case.text
+    assert messages.has_image_parts(case.history) is (case.vision == 1.0)
+
+
 if __name__ == '__main__':
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f'PASS {t.__name__}')
-        except Exception as exc:
-            failed += 1
-            print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
-    print(f'--- {len(tests) - failed}/{len(tests)} passed')
-    sys.exit(1 if failed else 0)
+    sys.exit(pytest.main([__file__]))

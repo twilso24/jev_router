@@ -2,6 +2,7 @@
 # helpers/signals.py does not exist yet; expect ImportError.
 # Run: /opt/venv-a0/bin/python tests/test_signals.py
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -69,23 +70,6 @@ def test_malformed_answers_return_none():
     assert sig is None
 
 
-
-
-def test_build_state_includes_pool_snapshot():
-    from helpers.pool import PoolEntry
-    entries = [
-        PoolEntry('Power', 'chat', 'zai_coding', 'glm-5.3', vision=False),
-        PoolEntry('Default', 'chat', 'zai_coding', 'glm-5.3-flash', vision=True),
-    ]
-    state = signals.build_state('hi', [], pool_entries=entries)
-    snap = state['available_models']
-    assert len(snap) == 2
-    assert snap[0] == {'preset': 'Power', 'provider': 'zai_coding',
-                       'model': 'glm-5.3', 'vision': False, 'ctx_length': None}
-    assert snap[1]['vision'] is True
-    assert 'ctx_length' in snap[1]
-
-
 def test_build_state_without_pool_omits_snapshot():
     state = signals.build_state('hi', [])
     assert 'available_models' not in state
@@ -99,11 +83,14 @@ def test_judge_passes_pool_snapshot_to_query():
         return _ok_result()
 
     from helpers.pool import PoolEntry
-    entries = [PoolEntry('Default', 'chat', 'p', 'm')]
+    entries = [
+        PoolEntry('A', 'chat', 'p', 'm', description='First preset'),
+        PoolEntry('B', 'chat', 'p', 'm', description='Second preset'),
+    ]
     asyncio.run(signals.judge(
         message='x', attachments=[], query_fn=fake_query,
         client=object(), model='jev-latest', pool_entries=entries))
-    assert captured['state']['available_models'][0]['preset'] == 'Default'
+    assert captured['state']['available_models'][0]['preset'] == 'A'
 
 
 def _with_dbg_capture():
@@ -163,7 +150,7 @@ def test_timeout_retry_recovers_on_second_attempt():
     calls = []
     try:
         async def flaky(client, state, questions, model):
-            calls.append(1)
+            calls.append(json.dumps((state, questions, model), sort_keys=True))
             if len(calls) == 1:
                 await asyncio.sleep(10)
             return _ok_result()
@@ -174,6 +161,7 @@ def test_timeout_retry_recovers_on_second_attempt():
         assert sig is not None, 'retry did not recover the judgment'
         assert sig.task_class == 'coding', sig
         assert len(calls) == 2, f'expected 2 attempts, got {len(calls)}'
+        assert calls[0] == calls[1], 'the retry changed the judgment input'
         assert any('retry' in m.lower() for m in logged), logged
     finally:
         restore()
@@ -298,14 +286,19 @@ def test_parse_tolerates_missing_fit_answers():
 
 
 def test_parse_reads_valid_fit_and_profile():
-    s = signals._parse(_fit_result(), fit_options=['Fast', 'Story'])
-    assert s.preset_fit == 'Story'
+    s = signals._parse(_fit_result(fit='Default'),
+                       fit_options=['Fast', 'Default'])
+    assert s is not None
+    assert (s.task_class, s.preset_fit) == ('coding', 'Default')
+    assert s.task_class_confidence == 0.9
     assert s.preset_fit_confidence == 0.8
     assert s.profile_match == 0.9
 
 
 def test_parse_rejects_fit_outside_options():
     s = signals._parse(_fit_result(fit='Ghost'), fit_options=['Fast', 'Story'])
+    assert s is not None
+    assert s.task_class == 'coding'
     assert s.preset_fit is None
     assert s.preset_fit_confidence == 0.0
 
@@ -375,3 +368,203 @@ def test_parse_out_of_options_task_class_falls_back_to_chat():
     sig = signals._parse(res)
     assert sig is not None, 'a bogus class must not kill the judgment'
     assert sig.task_class == 'chat'
+
+
+# --- T9: minimal request and strict answer path ---
+
+
+def test_build_state_minimal_omits_available_models_by_default():
+    """Minimal request: available_models omitted unless quality floor holds."""
+    from helpers.pool import PoolEntry
+    entries = [PoolEntry('Fast', 'chat', 'openrouter', 'm1', vision=False)]
+    state = signals.build_state('refactor module', [], pool_entries=entries)
+    # By default, minimal request should not include available_models
+    assert 'available_models' not in state, 'minimal request omits candidate metadata'
+    assert state['message'] == 'refactor module'
+    assert state['attachments'] == []
+    assert state['agent_profile'] == ''
+
+
+def test_build_state_includes_available_models_when_quality_floor_met():
+    """When quality floor holds (2+ presets with descriptions), include available_models."""
+    from helpers.pool import PoolEntry
+    entries = [
+        PoolEntry('Fast', 'chat', 'openrouter', 'm1', vision=False, description='Quick work'),
+        PoolEntry('Story', 'chat', 'a0_venice', 'aion', vision=True, description='Deep work'),
+    ]
+    state = signals.build_state('refactor module', [], pool_entries=entries)
+    # Quality floor: 2+ presets with descriptions -> include available_models
+    assert 'available_models' in state
+    assert len(state['available_models']) == 2
+    assert state['available_models'][0]['preset'] == 'Fast'
+    assert state['available_models'][0]['description'] == 'Quick work'
+
+
+def test_build_state_preserves_attachment_presence():
+    """Minimal request retains attachment presence indicator."""
+    state = signals.build_state('look at this', ['image1.png'])
+    assert state['attachments'] == ['image1.png']
+
+
+def test_build_questions_only_supported_builtins():
+    """Only supported built-in questions are included."""
+    q = signals.build_questions()
+    supported = {'task_class', 'complexity', 'vision_needed', 'delegate_worthy'}
+    assert set(q) == supported, 'only core four questions by default'
+
+
+def test_build_questions_preset_fit_only_with_two_plus_presets():
+    """preset_fit only added when 2+ presets available."""
+    from helpers.pool import PoolEntry
+    # Single preset - no preset_fit
+    q = signals.build_questions(pool_entries=[PoolEntry('Only', 'chat', 'p', 'm')])
+    assert 'preset_fit' not in q
+    # Two presets - preset_fit included
+    q = signals.build_questions(pool_entries=[
+        PoolEntry('A', 'chat', 'p', 'm'),
+        PoolEntry('B', 'chat', 'p', 'm'),
+    ])
+    assert 'preset_fit' in q
+    assert q['preset_fit']['type'] == 'choice'
+
+
+def test_build_questions_profile_match_only_with_active_profile():
+    """profile_match only added when active profile supplied."""
+    q = signals.build_questions()
+    assert 'profile_match' not in q
+    q = signals.build_questions(agent_profile='developer')
+    assert 'profile_match' in q
+    assert q['profile_match']['type'] == 'noul'
+    assert 'developer' in q['profile_match']['instructions']
+
+
+def test_parse_fail_closed_on_missing_required_answers():
+    """Missing required answers (task_class, complexity, vision_needed, delegate_worthy) fail closed."""
+    # Missing task_class
+    res = {'answers': {
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Missing complexity
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Missing vision_needed
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Missing delegate_worthy
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1}}}
+    assert signals._parse(res) is None
+
+
+def test_parse_optional_answers_remain_absent_when_missing():
+    """Missing optional answers (preset_fit, profile_match) remain absent, don't fail."""
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    sig = signals._parse(res)
+    assert sig is not None
+    assert sig.preset_fit is None
+    assert sig.preset_fit_confidence == 0.0
+    assert sig.profile_match is None
+
+
+def test_parse_out_of_range_values_invalid():
+    """Out-of-range/non-finite values are invalid and fail closed."""
+    # Non-finite complexity
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': float('inf')},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Non-finite vision_needed
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': float('nan')},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Out of range noul (>1)
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 1.5},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Out of range noul (<0)
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': -0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+    # Negative confidence
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': -0.1},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5}}}
+    assert signals._parse(res) is None
+
+
+def test_parse_preset_fit_confidence_out_of_range():
+    """preset_fit confidence out of range falls back to 0.0, doesn't fail batch."""
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5},
+        'preset_fit': {'type': 'choice', 'choice': 'Fast', 'confidence': 1.5},
+    }}
+    sig = signals._parse(res, fit_options=['Fast', 'Story'])
+    assert sig is not None
+    assert sig.preset_fit == 'Fast'
+    assert sig.preset_fit_confidence == 0.0  # clamped to 0.0 for out of range
+
+
+def test_parse_profile_match_out_of_range():
+    """profile_match out of range becomes None, doesn't fail batch."""
+    res = {'answers': {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2},
+        'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5},
+        'profile_match': {'type': 'noul', 'noul': 1.5},
+    }}
+    sig = signals._parse(res)
+    assert sig is not None
+    assert sig.profile_match is None
+
+
+def test_no_arbitrary_custom_observables_in_questions():
+    """No arbitrary custom observables are added to questions."""
+    from helpers.pool import PoolEntry
+    entries = [
+        PoolEntry('A', 'chat', 'p', 'm', description='desc'),
+        PoolEntry('B', 'chat', 'p', 'm', description='desc'),
+    ]
+    q = signals.build_questions(pool_entries=entries, agent_profile='developer')
+    # Only allowed question types
+    for name, question in q.items():
+        assert question['type'] in ('choice', 'noul', 'score'), f'unexpected type: {question["type"]}'
+        assert set(question.keys()).issubset({'type', 'instructions', 'criteria'}), f'extra keys: {set(question.keys())}'
+    # No custom question IDs
+    allowed_ids = {'task_class', 'complexity', 'vision_needed', 'delegate_worthy', 'preset_fit', 'profile_match'}
+    assert set(q.keys()).issubset(allowed_ids), f'unexpected question IDs: {set(q.keys()) - allowed_ids}'
+
+
+if __name__ == '__main__':
+    import pytest
+    sys.exit(pytest.main([__file__]))

@@ -66,14 +66,43 @@ def resolve_api_key(config, environ=None):
     return str(env.get('TYPESAFE_API_KEY') or '').strip()
 
 
+DEFAULT_MODEL = "jev-latest"
+
+
+def resolve_model(config):
+    """Return the effective judge model ID for a config.
+
+    A valid nonempty string is the configured intent and round-trips with
+    only surrounding space trimmed. Absent, blank or wrong-typed values
+    resolve to DEFAULT_MODEL as the *effective* ID; the fallback is never
+    written back into the config, so intent and resolution stay distinct.
+    Never raises.
+    """
+    try:
+        raw = (config or {}).get("model")
+    except Exception:
+        return DEFAULT_MODEL
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            return text
+    return DEFAULT_MODEL
+
+
 def validate_config(config):
-    """Validate jev_router Jev config; returns (model, timeout)."""
+    """Validate jev_router Jev config; returns (model, timeout).
+
+    A blank or omitted model is valid and resolves to DEFAULT_MODEL; a
+    non-string type is rejected so a caller still sees the bad save. The
+    input config is never mutated.
+    """
     api_key = config.get("api_key", "")
     if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("TypeSafe API key must be a non-empty string.")
-    model = config.get("model", "jev-latest")
-    if not isinstance(model, str) or not model.strip():
-        raise ValueError("Set a nonempty model name in TypeSafe AI settings.")
+    raw_model = config.get("model")
+    if raw_model is not None and not isinstance(raw_model, str):
+        raise ValueError("Jev model must be a string; leave blank for jev-latest.")
+    model = resolve_model(config)
     timeout = config.get("timeout", 30)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 1 <= timeout <= 300:
         raise ValueError("TypeSafe timeout must be between 1 and 300 seconds.")
@@ -82,6 +111,40 @@ def validate_config(config):
 
 _CLIENT_CACHE: dict = {}
 _CLIENT_CACHE_MAX = 8
+# Resolved effective model per live client id. Some SDK stand-ins (test
+# doubles, fake modules) cannot take attributes, so the capture must not
+# depend on setattr succeeding.
+_CAPTURED_CLIENT_MODEL: dict = {}
+
+
+def captured_model(client):
+    """Return the resolved effective ID captured for a client, or None."""
+    if client is None:
+        return None
+    captured = getattr(client, '_jev_model', None)
+    if isinstance(captured, str) and captured:
+        return captured
+    return _CAPTURED_CLIENT_MODEL.get(id(client))
+
+
+def _capture(client, resolved):
+    """Record the resolved effective ID for one client, bounded.
+
+    Registry first: attribute stamping is optional because SDK stand-ins may
+    reject it. Keeps at most `_CLIENT_CACHE_MAX` extra entries.
+    """
+    if client is None or not resolved:
+        return
+    try:
+        while len(_CAPTURED_CLIENT_MODEL) >= _CLIENT_CACHE_MAX:
+            _CAPTURED_CLIENT_MODEL.pop(next(iter(_CAPTURED_CLIENT_MODEL)))
+        _CAPTURED_CLIENT_MODEL[id(client)] = resolved
+    except Exception:
+        pass
+    try:
+        client._jev_model = resolved
+    except Exception:
+        pass
 
 
 def get_client(api_key, model, timeout):
@@ -91,22 +154,33 @@ def get_client(api_key, model, timeout):
     client each time wastes connections. Cache is bounded; any cache failure
     falls back to a fresh client. Never raises on cache hit/miss itself."""
     try:
-        k = (str(api_key or ''), str(model or ''), float(timeout or 30))
+        resolved = resolve_model({'model': model})
+        k = (str(api_key or ''), resolved, float(timeout or 30))
         cached = _CLIENT_CACHE.get(k)
         if cached is not None:
             return cached
         from typesafe_sdk import AsyncTypeSafeClient
         client = AsyncTypeSafeClient(
             api_key=k[0], model=k[1], timeout=k[2])
+        # Capture the resolved effective ID: the SDK keeps no readable
+        # model attribute, and blank vs explicit default must be provably
+        # the same identity rather than two lookalike clients. Registry
+        # first, since some SDK stand-ins reject setattr.
+        _capture(client, resolved)
         while len(_CLIENT_CACHE) >= _CLIENT_CACHE_MAX:
             _CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE)))
         _CLIENT_CACHE[k] = client
         return client
     except Exception:
         from typesafe_sdk import AsyncTypeSafeClient
-        return AsyncTypeSafeClient(
+        client = AsyncTypeSafeClient(
             api_key=str(api_key or ''), model=str(model or ''),
             timeout=float(timeout or 30))
+        try:
+            _capture(client, resolve_model({'model': model}))
+        except Exception:
+            pass
+        return client
 
 
 async def query(client, state, questions, model, timeout_s=2.0, on_error=None):
@@ -116,10 +190,13 @@ async def query(client, state, questions, model, timeout_s=2.0, on_error=None):
     secrets). When on_error is provided it receives the same detail string.
     """
     try:
+        from msgspec import to_builtins
+
         validate_request(state, questions)
         start = time.monotonic()
         response = await client.system_one(state=state, questions=questions, model=model)
-        result = response.model_dump(mode='json')
+        # SDK 0.6 responses are msgspec structs; keep JSON-style score keys.
+        result = to_builtins(response, str_keys=True)
         if set(result["answers"]) != set(questions):
             raise ValueError("TypeSafe returned an incomplete set of answers; do not act on this result.")
         result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
