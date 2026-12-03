@@ -32,6 +32,12 @@ No other plugins required: the plugin bundles its own Jev helper and installs th
 - **Chat mentions**: per-message dials (`stop using zai`, `use venice`, `use free models`) with optional TTL (`tonight`, `today`, `for N hours`). Quoted content (fenced code blocks, comment lines, blockquotes, inline backtick spans) is stripped before parsing, so pasting policy examples or tool output cannot trigger dials.
 - **Circuit breaker**: auto-excludes providers on `breaker_threshold` build failures; recovers on success or cooldown expiry. Overrides all other rules for health.
 
+### Preset rate limits
+
+Set **Requests per minute**, **Input tokens per minute**, and **Output tokens per minute** in the chat model preset editor. Jev carries those limits into the routed model, including when a routing decision is cached. Presets that point to the same provider and model share a quota bucket and use the strictest nonzero value for each limit. A value of `0` leaves that dimension uncapped unless another preset sharing the bucket sets a cap.
+
+On Agent Zero builds with per-attempt rate-limit admission, retries also reserve capacity, and local subagents and swarm workers in the same process wait on their selected model when its bucket is full. Jev does not switch models while waiting. Per-attempt admission is an Agent Zero framework feature; updating the plugin alone does not add it to older framework builds.
+
 ### Dynamic Profile Switching (opt-in)
 - **Mid-chat switching**: from message 2, one Jev judgment per user message (while the chat is idle) checks the task class. A switch needs confidence >= `dynamic_switch_threshold`, `dynamic_switch_consecutive` matching judgments in a row, and the `dynamic_switch_cooldown_seconds` per-profile cooldown.
 - **Respects the user**: manual profile choices always win; only the main chat profile is switched; preselect owns message 1. New-chat preselect requires only `chat_preselect: true` (it no longer depends on `delegation_mode`). Every new chat gets a profile: coding, research, security, and testing map to their subordinate profiles; chat, low-confidence, query failures, timeouts, and malformed answers fall back to `agent0`. Mid-chat switching still requires `dynamic_switch_enabled: true`.

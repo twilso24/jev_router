@@ -1,6 +1,20 @@
 # Changelog
 
 
+## [0.8.0] - 2026-12-03
+
+### Added
+
+- **Preset rate limits**: Jev carries preset `rl_requests`, `rl_input`, and
+  `rl_output` into the routed model, including on cache hits. Presets that
+  resolve to the same provider and model share one quota bucket using the
+  strictest nonzero cap per dimension; `0` leaves a dimension uncapped unless
+  another preset in the bucket sets a cap.
+
+### Changed
+
+- Version bumped to `0.8.0`; `docs/plans/` and `docs/specs/` remain gitignored.
+
 ## [0.7.15] - 2026-12-02
 
 ### Changed
