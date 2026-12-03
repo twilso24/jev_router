@@ -84,6 +84,7 @@ def _make_model_factory(ext=None):
             if isinstance(preset, dict):
                 preset_cfg = model_config.preset_to_config(preset) or {}
                 chat_cfg = preset_cfg.get('chat_model') or {}
+                cfg.update(_shared_quota_limits(model_config, cfg, chat_cfg))
                 preset_kwargs = chat_cfg.get('kwargs')
                 if isinstance(preset_kwargs, dict):
                     import copy
@@ -98,6 +99,27 @@ def _make_model_factory(ext=None):
         return model
 
     return factory
+
+
+def _shared_quota_limits(model_config, selected: dict, chat_cfg: dict) -> dict:
+    """Use the strictest nonzero cap per dimension across chat aliases."""
+    from usr.plugins.jev_router.helpers import capacity
+
+    key = capacity.quota_key(selected['provider'], selected['name'])
+    try:
+        presets = model_config.get_presets()
+    except Exception as exc:
+        _dbg('shared quota lookup skipped: ' + type(exc).__name__)
+        presets = []
+    peers = []
+    for preset in presets:
+        if not isinstance(preset, dict):
+            continue
+        chat = preset.get('chat')
+        if isinstance(chat, dict) and capacity.quota_key(
+                chat.get('provider'), chat.get('name')) == key:
+            peers.append(chat)
+    return capacity.effective_limits(chat_cfg, peers)
 
 
 def _preset_effort(model) -> str:

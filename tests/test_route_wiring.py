@@ -655,7 +655,7 @@ def test_actual_transport_captures_routed_effort(
     assert responses['extra_body']['vendor'] == {'keep': True}
 
 
-def _stub_model_factory_dependencies(monkeypatch, preset, captured):
+def _stub_model_factory_dependencies(monkeypatch, preset, captured, *, catalog=None):
     class Config:
         def __init__(self, cfg):
             self.provider = cfg['provider']
@@ -668,9 +668,14 @@ def _stub_model_factory_dependencies(monkeypatch, preset, captured):
 
     fake_model_config = types.ModuleType(
         'plugins._model_config.helpers.model_config')
-    fake_model_config.get_preset_by_name = lambda name: preset if name == preset['name'] else None
+    presets = [preset] if catalog is None else catalog
+    fake_model_config.get_presets = lambda: presets
+    fake_model_config.get_preset_by_name = lambda name: next(
+        (p for p in presets if p['name'] == name), None)
+    # Mirror the reference plugin: the whole chat block passes through,
+    # including rl_requests / rl_input / rl_output, not only kwargs.
     fake_model_config.preset_to_config = lambda value: {
-        'chat_model': {'kwargs': value['chat']['kwargs']}}
+        'chat_model': dict(value['chat'])}
 
     def build_model_config(cfg, model_type):
         captured.update(cfg)
@@ -679,8 +684,14 @@ def _stub_model_factory_dependencies(monkeypatch, preset, captured):
     fake_model_config.build_model_config = build_model_config
     fake_models = types.ModuleType('models')
     fake_models.ModelType = SimpleNamespace(CHAT='chat')
-    fake_models.get_chat_model = lambda provider, name, model_config, **kwargs: (
-        _EffortModel(provider, name, kwargs, model_config.kwargs))
+    def get_chat_model(provider, name, model_config, **kwargs):
+        model = _EffortModel(provider, name, kwargs, model_config.kwargs)
+        model.a0_model_conf.limit_requests = captured.get('rl_requests', 0)
+        model.a0_model_conf.limit_input = captured.get('rl_input', 0)
+        model.a0_model_conf.limit_output = captured.get('rl_output', 0)
+        return model
+
+    fake_models.get_chat_model = get_chat_model
     for name in ('plugins', 'plugins._model_config', 'plugins._model_config.helpers'):
         package = types.ModuleType(name)
         package.__path__ = []
@@ -717,7 +728,9 @@ def test_real_fastpath_cache_keeps_selected_factory_inputs(monkeypatch, tmp_path
     endpoint = 'https://fast.example.invalid/v1'
     entry = PoolEntry('Fast', 'chat', 'venice', 'm', api_base=endpoint,
                       ctx_length=8192, vision=True)
-    preset = {'name': 'Fast', 'chat': {'kwargs': {'reasoning_effort': 'high'}}}
+    preset = {'name': 'Fast', 'chat': {'rl_requests': 1, 'rl_input': 2000,
+                                      'rl_output': 300,
+                                      'kwargs': {'reasoning_effort': 'high'}}}
     factory_inputs = {}
     _stub_model_factory_dependencies(monkeypatch, preset, factory_inputs)
     (tmp_path / 'routing-policy.yaml').write_text(
@@ -756,6 +769,8 @@ def test_real_fastpath_cache_keeps_selected_factory_inputs(monkeypatch, tmp_path
     assert first.kwargs.get('api_base') == endpoint
     assert second.kwargs.get('api_base') == endpoint
     assert selections == ['Fast', 'Fast']
+    assert [(m.a0_model_conf.limit_requests, m.a0_model_conf.limit_input,
+             m.a0_model_conf.limit_output) for m in (first, second)] == [(1, 2000, 300)] * 2
     assert factory_inputs['provider'] == 'venice'
     assert factory_inputs['name'] == 'm'
     assert factory_inputs['api_base'] == endpoint
@@ -987,3 +1002,55 @@ def test_cache_invalidated_by_policy_revision(monkeypatch, tmp_path):
     policy.write_text(baseline + 'provider_rules:\n  exclude: [venice]\n')
     assert run() == run() == 'Second'
     assert calls == ['hi', 'hi']
+
+
+def test_model_factory_preserves_preset_rate_limits(monkeypatch):
+    """Spec Phase 1: routed models keep rl_requests/rl_input/rl_output."""
+    ext_mod = _load_ext('fp-rate-limits', [])
+    captured = {}
+    preset = {'name': 'P', 'chat': {
+        'rl_requests': 1, 'rl_input': 2000, 'rl_output': 300,
+        'kwargs': {'vendor_option': 'keep'}}}
+    _stub_model_factory_dependencies(monkeypatch, preset, captured)
+    model = ext_mod._make_model_factory()(_effort_entry())
+    assert captured['rl_requests'] == 1
+    assert captured['rl_input'] == 2000
+    assert captured['rl_output'] == 300
+    # Routing metadata must not leak into provider request kwargs.
+    assert model.kwargs == {'vendor_option': 'keep'}
+
+
+def test_model_factory_uses_strictest_shared_quota_limits(monkeypatch):
+    """Spec invariant 2: provider+model aliases share one strictest cap."""
+    ext_mod = _load_ext('fp-rate-limits-aliases', [])
+    presets = [
+        {'name': alias, 'chat': {'provider': 'a0_venice', 'name': 'm',
+                                 'rl_requests': rpm, 'rl_input': tokens,
+                                 'rl_output': output}}
+        for alias, rpm, tokens, output in (
+            ('Fast', 5, 3000, 50), ('Efficient', 1, 2000, 0),
+            ('Third', 3, 0, 100))]
+    presets.append({'name': 'Other', 'chat': {'provider': 'a0_venice',
+                                              'name': 'other', 'rl_input': 1}})
+    for alias in ('Fast', 'Efficient', 'Third'):
+        captured = {}
+        entry = _effort_entry()
+        entry.preset_name = alias
+        _stub_model_factory_dependencies(monkeypatch, presets[0], captured,
+                                         catalog=presets)
+        ext_mod._make_model_factory()(entry)
+        assert captured['rl_requests'] == 1
+        assert captured['rl_input'] == 2000
+        assert captured['rl_output'] == 50
+
+
+def test_model_factory_missing_or_malformed_limits_are_safe(monkeypatch):
+    ext_mod = _load_ext('fp-rate-limits-missing', [])
+    captured = {}
+    preset = {'name': 'P', 'chat': {
+        'rl_requests': 'bad', 'rl_input': None, 'rl_output': -1}}
+    _stub_model_factory_dependencies(monkeypatch, preset, captured)
+    ext_mod._make_model_factory()(_effort_entry())
+    assert captured['rl_requests'] == 0
+    assert captured['rl_input'] == 0
+    assert captured['rl_output'] == 0
