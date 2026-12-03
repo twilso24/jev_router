@@ -1,6 +1,14 @@
 # Changelog
 
 
+## [0.8.1] - 2026-12-03
+
+### Changed
+
+- **Worktree cleanup**: removed build artifacts, cache directories, and
+  Phase 3 draft scaffolding; `.a0proj/` restored from tracked state.
+- Branch `update/jev-router-v0.7.1` deleted locally and remotely.
+
 ## [0.8.0] - 2026-12-03
 
 ### Added
