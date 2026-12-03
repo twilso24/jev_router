@@ -4,5 +4,4 @@ __pycache__/
 wire-state.json
 plugin/
 
-docs/plans/
-docs/specs/
+docs/
