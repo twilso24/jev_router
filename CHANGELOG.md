@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.1] - 2026-12-16
+
+### Fixed
+- Corrected the plugin author to the repository owner’s GitHub username. No runtime changes from 0.9.0.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

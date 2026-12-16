@@ -1,6 +1,6 @@
 # jev_router
 
-Jev Router **0.9.0** selects Agent Zero presets using TypeSafe Jev and routing policies. Mandatory restrictions can block dispatch.
+Jev Router **0.9.1** selects Agent Zero presets using TypeSafe Jev and routing policies. Mandatory restrictions can block dispatch.
 
 In global settings, choose **Data & Storage → Export rules (JSON)** and confirm. Keep `jev-preferences.json` private: it contains unencrypted targets and schedules. Scope IDs become numbered groups. This inventory cannot restore preferences; import and clear-rules controls are not included.
 
