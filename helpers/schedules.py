@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-import yaml
+from zoneinfo import ZoneInfo
 
 DAY_NAMES = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 DAY_ALIASES = {
@@ -17,7 +17,7 @@ class Schedule:
     name: str
     window: str = ''                 # '' = all day; 'HH:MM-HH:MM', wrap ok
     days: list = field(default_factory=list)   # [] = every day
-    timezone: str = 'instance'       # informational; matching is instance-local
+    timezone: str = 'instance'       # IANA name or instance-local
     prefer: list = field(default_factory=list)  # soft provider boost
     exclude: list = field(default_factory=list)  # hard provider block
 
@@ -28,7 +28,8 @@ def load_schedules(path) -> list[Schedule]:
         p = Path(path)
         if not p.exists():
             return []
-        data = yaml.safe_load(p.read_text()) or {}
+        from .policy_store import read_fields
+        data = read_fields(p) or {}
     except Exception:
         return []
     if not isinstance(data, dict):
@@ -94,10 +95,16 @@ def active_schedule(items: list[Schedule],
                     now: datetime | None = None) -> Schedule | None:
     """First schedule matching day + window wins (spec decision #9)."""
     now = now or datetime.now()
-    minutes = now.hour * 60 + now.minute
     for s in items:
-        if not day_matches(s.days, now.weekday()):
+        # Never substitute instance time for an unknown named zone.
+        local = now if s.timezone == 'instance' else now.astimezone(ZoneInfo(s.timezone))
+        minutes = local.hour * 60 + local.minute
+        if not window_matches(s.window, minutes):
             continue
-        if window_matches(s.window, minutes):
+        weekday = local.weekday()
+        if s.window and minutes < _parse_hhmm(s.window.split('-', 1)[0]):
+            # Only the after-midnight portion of a wrapping window can match here.
+            weekday -= 1
+        if day_matches(s.days, weekday):
             return s
     return None

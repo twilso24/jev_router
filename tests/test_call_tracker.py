@@ -232,3 +232,109 @@ def test_is_wrapped_reflects_instrument_state():
     assert call_tracker.is_wrapped(m) is False
     call_tracker.instrument(m, 'prov', 'Preset', lambda *a: None)
     assert call_tracker.is_wrapped(m) is True
+
+
+def test_outcome_prefixes_and_single_binding():
+    import inspect
+    from unittest.mock import Mock
+    fields = 'provider preset ok duration error usage fallback cold_start cold_start_ms context_pressure ctx_length estimated_tokens'.split()
+    for width in (9, 10, 11, 12):
+        model = _FakeModel()
+        cb = Mock()
+        cb.__signature__ = inspect.Signature([
+            inspect.Parameter(name, inspect.Parameter.POSITIONAL_ONLY)
+            for name in fields[:width]])
+        call_tracker.instrument(model, 'p', 'q', cb, fallback_from_preset='prior')
+        del cb.__signature__  # invocation must use the registered shape
+        for _ in range(2):
+            assert _run(model.unified_call()) == 'resp'
+        assert cb.call_count == 2
+        for call in cb.call_args_list:
+            assert len(call.args) == width
+            assert call.args[6:] == ('prior', False, None, False, None, None)[:width - 6]
+
+
+def test_callback_internal_typeerror_not_retried():
+    seen = []
+    def callback(provider, preset, ok, duration, error, usage=None, fallback=None,
+                 cold_start=None, cold_start_ms=None):
+        seen.append(provider)
+        raise TypeError('internal')
+    model = _FakeModel()
+    call_tracker.instrument(model, 'p', 'q', callback)
+    assert _run(model.unified_call()) == 'resp'
+    assert seen == ['p']
+
+
+
+
+class _StreamModel:
+    def __init__(self, result=None, early_close=False):
+        self.closed = False
+        self.result = result
+        self.early_close = early_close
+
+    async def _transport(self):
+        try:
+            yield 'first'
+            yield self.result
+        finally:
+            self.closed = True
+
+    async def unified_turn(self, **kwargs):
+        stream = self._transport()
+        try:
+            async for value in stream:
+                if self.early_close:
+                    await stream.aclose()
+                    return self.result
+            return self.result
+        finally:
+            await stream.aclose()
+
+
+def test_cancellation_and_early_stream_close_lifecycle():
+    class Pending:
+        async def unified_turn(self, **kwargs):
+            await asyncio.Future()
+
+    seen, model = [], Pending()
+    call_tracker.instrument(model, 'p', 'q', lambda *args: seen.append(args))
+
+    async def cancel():
+        task = asyncio.create_task(model.unified_turn())
+        await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    _run(cancel())
+    assert seen == []
+    from types import SimpleNamespace
+    partial = SimpleNamespace(usage={})
+    stream = _StreamModel(result=partial, early_close=True)
+    call_tracker.instrument(stream, 'p', 'q', lambda *args: seen.append(args))
+    # Agent Zero returns its accumulated LLMResult after an early transport close.
+    assert _run(stream.unified_turn()) is partial
+    assert stream.closed and len(seen) == 1
+    assert seen[0][2] is True and seen[0][4] is None
+
+
+def test_stream_usage_and_clock_monotonicity():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from helpers.telemetry import usage_fields
+
+    result = SimpleNamespace(usage={
+        'prompt_tokens': 11, 'completion_tokens': 7, 'cost': 0.0})
+    seen, stream = [], _StreamModel(result=result)
+    call_tracker.instrument(stream, 'p', 'q', lambda *args: seen.append(args))
+    mono = iter([100.0, 101.5])
+    with patch('helpers.call_tracker._now', lambda: next(mono)):
+        assert _run(stream.unified_turn()) is result
+    assert stream.closed and len(seen) == 1
+    assert seen[0][2] is True and seen[0][3] == 1.5
+    assert usage_fields(result) == {
+        'input_tokens': 11, 'output_tokens': 7, 'cost_usd': 0.0}

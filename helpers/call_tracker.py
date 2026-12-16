@@ -2,7 +2,12 @@
 # outcomes (success/failure, duration, error text) and feed the circuit
 # breaker with live evidence instead of build-time failures only.
 import asyncio
+import inspect
+import logging
 import time
+
+
+_now = time.monotonic
 
 _MARK = '_jev_tracked'
 _CB = '_jev_on_outcome'
@@ -14,6 +19,8 @@ _COLD_START_MS = '_jev_cold_start_ms'
 _CONTEXT_PRESSURE = '_jev_context_pressure'
 _CTX_LENGTH = '_jev_ctx_length'
 _ESTIMATED_TOKENS = '_jev_estimated_tokens'
+_MODEL_NAME = '_jev_model_name'
+_CAPABILITIES = '_jev_capabilities'
 # framework entry points that reach the provider: the chat turn path uses
 # unified_turn, legacy/utility paths use unified_call
 _METHODS = ('unified_call', 'unified_turn')
@@ -25,15 +32,15 @@ def instrument(model, provider: str, preset: str, on_outcome,
                 cold_start_ms: int | None = None,
                 context_pressure: bool = False,
                 ctx_length: int | None = None,
-                estimated_tokens: int | None = None) -> bool:
+                estimated_tokens: int | None = None,
+                model_name: str = '',
+                capabilities=None) -> bool:
     """Wrap the model's unified entry points so each call reports an outcome
     tuple (provider, preset, ok, duration_s, error_or_None) via on_outcome.
 
-    When the callback declares nine positional params (usage, fallback, cold_start,
-    cold_start_ms, context_pressure, ctx_length, estimated_tokens are appended),
-    it also receives the normalized usage dict extracted from a successful
-    response and the preset this call fell back from. Callbacks with fewer
-    params or varargs keep the legacy five-tuple.
+    Legacy callbacks and pure varargs receive five fields. Extended callbacks
+    receive the registered prefix of usage, fallback, cold_start, cold_start_ms,
+    context_pressure, ctx_length and estimated_tokens.
 
     Idempotent per model instance: a second instrument() on the same object
     refreshes attribution/callback and never double-wraps. Wrapping both
@@ -43,6 +50,7 @@ def instrument(model, provider: str, preset: str, on_outcome,
     """
     if model is None:
         return False
+    on_outcome = _bind_callback(on_outcome)
     if getattr(model, _MARK, False):
         # already wrapped (e.g. cached model): refresh attribution/callback
         # only, never double-wrap the call itself.
@@ -57,6 +65,8 @@ def instrument(model, provider: str, preset: str, on_outcome,
             setattr(model, _CONTEXT_PRESSURE, context_pressure)
             setattr(model, _CTX_LENGTH, ctx_length)
             setattr(model, _ESTIMATED_TOKENS, estimated_tokens)
+            setattr(model, _MODEL_NAME, str(model_name or ''))
+            setattr(model, _CAPABILITIES, capabilities if isinstance(capabilities, dict) else None)
         except Exception:
             pass
         return False
@@ -77,6 +87,8 @@ def instrument(model, provider: str, preset: str, on_outcome,
         setattr(model, _CONTEXT_PRESSURE, context_pressure)
         setattr(model, _CTX_LENGTH, ctx_length)
         setattr(model, _ESTIMATED_TOKENS, estimated_tokens)
+        setattr(model, _MODEL_NAME, str(model_name or ''))
+        setattr(model, _CAPABILITIES, capabilities if isinstance(capabilities, dict) else None)
         setattr(model, _MARK, True)
         return True
     except Exception:
@@ -102,33 +114,53 @@ def _wrap_method(model, name: str, inflight: set) -> None:
             (_COLD_START, False), (_COLD_START_MS, None),
             (_CONTEXT_PRESSURE, False), (_CTX_LENGTH, None), (_ESTIMATED_TOKENS, None),
         ))
-        start = time.time()
+        identity = getattr(model, _MODEL_NAME, '')
+        caps = getattr(model, _CAPABILITIES, None)
         if task is not None:
             inflight.add(task)
-        # CancelledError bypasses `except Exception` by design: a cancelled
-        # call is not a provider failure; finally still clears the guard
+        start = _now()
         try:
             resp = await orig(*args, **kwargs)
+        except asyncio.CancelledError:
+            _local_outcome(attribution[0], identity, caps, start, _now(), False, True)
+            raise
         except Exception as exc:
-            _report(callback, attribution, False, time.time() - start, str(exc), None)
+            end = _now()
+            _local_outcome(attribution[0], identity, caps, start, end, False)
+            _report(callback, attribution, False, end - start, str(exc), None)
             raise
         finally:
             if task is not None:
                 inflight.discard(task)
-        _report(callback, attribution, True, time.time() - start, None, resp)
+        end = _now()
+        _local_outcome(attribution[0], identity, caps, start, end, True)
+        _report(callback, attribution, True, end - start, None, resp)
         return resp
 
     setattr(model, name, tracked)
 
 
+def _local_outcome(provider, identity, caps, start, end, ok, cancelled=False):
+    if not identity:
+        return
+    try:
+        from . import local_model_tracker
+        local_model_tracker.record_call_outcome(
+            provider, start, ok, model=identity, capabilities=caps,
+            finished_at=end, cancelled=cancelled)
+    except Exception:
+        pass  # Measurement must not mask the provider outcome.
+
+
 def _report(cb, attribution: tuple, ok: bool, duration: float,
             error: str | None, resp=None) -> None:
     try:
-        if not callable(cb):
+        if cb is None:
             return
+        callback, width = cb
         provider, preset, *metadata = attribution
         args = [provider, preset, ok, duration, error]
-        if _accepts_wide(cb):
+        if width > 5:
             usage = {
                 'input_tokens': None, 'output_tokens': None,
                 'cost_usd': None,
@@ -140,26 +172,31 @@ def _report(cb, attribution: tuple, ok: bool, duration: float,
                 except Exception:
                     pass
             args.extend([usage, *metadata])
-        cb(*args)
+        callback(*args[:width])
     except Exception:
         pass  # observability must never break the call
 
 
-def _accepts_wide(cb) -> bool:
-    """True when cb declares nine positional params (usage, fallback, cold_start,
-    cold_start_ms, context_pressure, ctx_length, estimated_tokens)."""
+def _bind_callback(cb):
+    """Choose the positional contract once, without probing by invocation."""
+    if cb is None:
+        return None
     try:
-        import inspect
-        params = inspect.signature(cb).parameters
-        if any(p.kind == inspect.Parameter.VAR_POSITIONAL
-               for p in params.values()):
-            return False
-        positional = [p for p in params.values()
-                      if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                    inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-        return len(positional) >= 9
+        sig = inspect.signature(cb)
+        slots = [p.name for p in sig.parameters.values()
+                 if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        width = len(slots)
+        extra = ['usage', 'fallback', 'cold_start', 'cold_start_ms',
+                 'context_pressure', 'ctx_length']
+        if width in (9, 10, 11) and slots[5:] != extra[:width - 5]:
+            raise ValueError('unknown intermediate fields')
+        if width not in (9, 10, 11, 12):
+            width = 5
+        sig.bind(*([None] * width))
+        return cb, width
     except Exception:
-        return False
+        logging.getLogger(__name__).warning('Unsupported Jev outcome callback signature')
+        return None
 
 
 def is_wrapped(model) -> bool:

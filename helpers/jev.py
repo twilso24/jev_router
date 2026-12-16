@@ -3,6 +3,8 @@
 Replaces the typesafe_ai dependency. Uses the typesafe_sdk package directly.
 """
 import os
+import asyncio
+import threading
 import json
 import math
 import time
@@ -12,13 +14,11 @@ from pathlib import Path
 DEBUG_LOG = Path(os.environ.get('JEV_ROUTER_DEBUG_LOG') or '/a0/tmp/jev_router_debug.log')
 
 
-def _dbg(msg: str) -> None:
-    """Best-effort debug-log write; never raises."""
+def _dbg(msg, level: str = 'debug') -> None:
+    """Opt-in debug log; checks the gate before building payloads."""
     try:
-        from datetime import datetime as _dt
-        stamp = _dt.now().strftime('%H:%M:%S.%f')[:-3]
-        with open(DEBUG_LOG, 'a') as f:
-            f.write(stamp + ' [jev] ' + msg + chr(10))
+        from . import router_logging as _rl
+        _rl.debug('jev', msg, level, path=DEBUG_LOG)
     except Exception:
         pass
 
@@ -147,43 +147,88 @@ def _capture(client, resolved):
         pass
 
 
-def get_client(api_key, model, timeout):
-    """Shared AsyncTypeSafeClient per (key, model, timeout).
+_CLIENT_LOCK = threading.Lock()
+_CLIENT_BUSY: dict = {}      # id(client) -> in-flight query count
+_CLIENT_RETIRED: set = set() # ids waiting for in-flight work to finish
+_CLIENT_OWNER: dict = {}     # id(client) -> event loop that owns it
 
-    Both routing and switching hooks run per message; building a fresh HTTP
-    client each time wastes connections. Cache is bounded; any cache failure
-    falls back to a fresh client. Never raises on cache hit/miss itself."""
+
+async def _close(client):
     try:
-        resolved = resolve_model({'model': model})
-        k = (str(api_key or ''), resolved, float(timeout or 30))
-        cached = _CLIENT_CACHE.get(k)
-        if cached is not None:
-            return cached
-        from typesafe_sdk import AsyncTypeSafeClient
-        client = AsyncTypeSafeClient(
-            api_key=k[0], model=k[1], timeout=k[2])
-        # Capture the resolved effective ID: the SDK keeps no readable
-        # model attribute, and blank vs explicit default must be provably
-        # the same identity rather than two lookalike clients. Registry
-        # first, since some SDK stand-ins reject setattr.
+        await client.aclose()
+    except Exception as exc:
+        _dbg('client cleanup failed: ' + type(exc).__name__)
+
+
+def _retire_locked(client) -> None:
+    """Caller holds _CLIENT_LOCK. Never run SDK code under that lock."""
+    cid = id(client)
+    if _CLIENT_BUSY.get(cid):
+        _CLIENT_RETIRED.add(cid)
+        return
+    _CLIENT_RETIRED.discard(cid)
+    _CAPTURED_CLIENT_MODEL.pop(cid, None)
+    owner = _CLIENT_OWNER.pop(cid, None)
+    if owner is not None and not owner.is_closed():
+        try:
+            owner.call_soon_threadsafe(lambda: owner.create_task(_close(client)))
+        except RuntimeError:
+            pass  # Loop shut down concurrently.
+
+
+def _release(client) -> None:
+    with _CLIENT_LOCK:
+        cid = id(client)
+        _CLIENT_BUSY[cid] -= 1
+        if not _CLIENT_BUSY[cid]:
+            del _CLIENT_BUSY[cid]
+            if cid in _CLIENT_RETIRED:
+                _retire_locked(client)
+
+
+def close_clients() -> None:
+    """Retire cached clients; outstanding queries release them in finally."""
+    with _CLIENT_LOCK:
+        for client in _CLIENT_CACHE.values():
+            _retire_locked(client)
+        _CLIENT_CACHE.clear()
+
+
+def get_client(api_key, model, timeout):
+    """Reuse only within the event loop that owns the HTTP transport."""
+    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+    try:
+        owner = asyncio.get_running_loop()
+    except RuntimeError:
+        owner = None
+    resolved = resolve_model({'model': model})
+    key = (str(api_key or ''), resolved, float(timeout or 30), owner)
+    with _CLIENT_LOCK:
+        if key in _CLIENT_CACHE:
+            return _CLIENT_CACHE[key]
+        # Only the routing judge may retry within the remaining deadline.
+        client = AsyncTypeSafeClient(api_key=key[0], model=resolved, timeout=key[2],
+                                     retry=RetryPolicy(max_retries=0))
         _capture(client, resolved)
         while len(_CLIENT_CACHE) >= _CLIENT_CACHE_MAX:
-            _CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE)))
-        _CLIENT_CACHE[k] = client
-        return client
-    except Exception:
-        from typesafe_sdk import AsyncTypeSafeClient
-        client = AsyncTypeSafeClient(
-            api_key=str(api_key or ''), model=str(model or ''),
-            timeout=float(timeout or 30))
-        try:
-            _capture(client, resolve_model({'model': model}))
-        except Exception:
-            pass
+            _retire_locked(_CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE))))
+        _CLIENT_OWNER[id(client)] = owner
+        _CLIENT_CACHE[key] = client
         return client
 
 
 async def query(client, state, questions, model, timeout_s=2.0, on_error=None):
+    """Run one Jev system_one call while holding the client open."""
+    cid = id(client)
+    with _CLIENT_LOCK:
+        _CLIENT_BUSY[cid] = _CLIENT_BUSY.get(cid, 0) + 1
+    try:
+        return await _query_inner(client, state, questions, model, on_error)
+    finally:
+        _release(client)
+
+
+async def _query_inner(client, state, questions, model, on_error=None):
     """Run one Jev system_one call. Returns result dict or None on any failure.
 
     Failures are logged with their concrete reason (type + message, no
@@ -197,7 +242,18 @@ async def query(client, state, questions, model, timeout_s=2.0, on_error=None):
         response = await client.system_one(state=state, questions=questions, model=model)
         # SDK 0.6 responses are msgspec structs; keep JSON-style score keys.
         result = to_builtins(response, str_keys=True)
-        if set(result["answers"]) != set(questions):
+        answers = result['answers']
+        # Only the routing batch allows partial optional evidence. Other
+        # callers still require an exact set of answers.
+        core = {'task_class', 'complexity', 'vision_needed', 'delegate_worthy'}
+        if core.issubset(questions):
+            optional = {'preset_fit', 'profile_match'}
+            for key in optional - questions.keys():
+                answers.pop(key, None)
+            missing = questions.keys() - answers.keys() - optional
+        else:
+            missing = questions.keys() - answers.keys()
+        if missing or answers.keys() - questions.keys():
             raise ValueError("TypeSafe returned an incomplete set of answers; do not act on this result.")
         result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
         return result

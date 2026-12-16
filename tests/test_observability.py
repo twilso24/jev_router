@@ -370,7 +370,7 @@ def test_callback_checks_switch_at_outcome_boundary(tmp_path, monkeypatch):
     model = _FakeTurn('raise')
     entry = SimpleNamespace(provider='prov', preset_name='Fast')
     trace = []
-    monkeypatch.setattr(hook, '_dbg', trace.append)
+    monkeypatch.setattr(hook, '_dbg', lambda m: trace.append(m() if callable(m) else m))
     monkeypatch.setattr(circuit_breaker, 'record_fail', lambda *a, **k: True)
     hook._instrument(ext, model, entry, 'Power', band='light')
     cfg['obs_fallback_enabled'] = False
@@ -422,7 +422,7 @@ def test_route_reports_unavailable_shadow_without_inventing_comparison(
     from helpers import router
     from helpers.pool import PoolEntry
     trace = []
-    monkeypatch.setattr(router.signals_mod, '_dbg', trace.append)
+    monkeypatch.setattr(router.signals_mod, '_dbg', lambda m: trace.append(m() if callable(m) else m))
     db = tmp_path / 'telemetry.db'
     entry = PoolEntry(**_VALID_POOL_ENTRY)
     result = asyncio.run(router.route(
@@ -474,7 +474,7 @@ def test_decision_db_failure_stays_diagnosable_with_optional_switches_off(tmp_pa
 
     trace = []
     monkeypatch.setattr(telemetry, 'init_db', fail_open)
-    monkeypatch.setattr(router.signals_mod, '_dbg', trace.append)
+    monkeypatch.setattr(router.signals_mod, '_dbg', lambda m: trace.append(m() if callable(m) else m))
     model = object()
     result = asyncio.run(router.route(
         cfg={'enabled': True}, entries=[PoolEntry(**_VALID_POOL_ENTRY)],

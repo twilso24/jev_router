@@ -20,10 +20,11 @@ def _load_ext(track):
     """Load the REPO extension file with stubbed plugin modules so the
     test gates this tree, never the deployed copy. `track` is a dict the
     stub call_tracker/telemetry/circuit_breaker record into."""
-    fake_messages = types.ModuleType('usr.plugins.jev_router.helpers.messages')
-    fake_messages.last_human_text = lambda msgs: msgs
-    fake_messages.extract_user_text = lambda raw: 'please route this'
-    fake_messages.has_image_parts = lambda msgs: False
+    spec = importlib.util.spec_from_file_location(
+        'usr.plugins.jev_router.helpers.messages',
+        Path(__file__).resolve().parents[1] / 'helpers/messages.py')
+    fake_messages = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fake_messages)
 
     fake_mentions = types.ModuleType('usr.plugins.jev_router.helpers.mentions')
     fake_mentions.parse = lambda text, providers: SimpleNamespace(
@@ -52,10 +53,13 @@ def _load_ext(track):
             fallback=True, advice=None)
 
     fake_router.route = fake_route
+    # These unit tests isolate instrumentation; b1_loop exercises real authorization.
+    fake_router.live_revision = lambda entries, path: ('fixed', False)
+    fake_router.authorized_result = lambda *args: True
 
     fake_tracker = types.ModuleType('usr.plugins.jev_router.helpers.call_tracker')
 
-    def instrument(model, provider, preset, on_outcome, fallback_from_preset=None):
+    def instrument(model, provider, preset, on_outcome, fallback_from_preset=None, *, model_name=None):
         if getattr(model, '_fake_wrapped', False):
             return False
         model._fake_wrapped = True
@@ -227,3 +231,77 @@ def test_kept_model_empty_name_falls_back_to_provider():
     assert track['instrumented'], 'empty name must still instrument'
     prov, label = track['instrumented'][0][1], track['instrumented'][0][2]
     assert (prov, label) == ('keptprov', 'keptprov')
+
+
+def _repo_helper(name):
+    path = EXT_PATH.parents[3] / 'helpers' / (name + '.py')
+    spec = importlib.util.spec_from_file_location('usr.plugins.jev_router.helpers.' + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_usage_roundtrip(tmp_path, monkeypatch):
+    call_tracker, telemetry = map(_repo_helper, ('call_tracker', 'telemetry'))
+    import usr.plugins.jev_router.helpers as package
+    track = _new_track()
+    hook = _load_ext(track)
+    for name, module in [('call_tracker', call_tracker), ('telemetry', telemetry),
+                         ('circuit_breaker', sys.modules[package.__name__ + '.circuit_breaker'])]:
+        monkeypatch.setattr(package, name, module, raising=False)
+        monkeypatch.setitem(sys.modules, package.__name__ + '.' + name, module)
+    ext = _make_ext(hook)
+    db = tmp_path / 'usage.db'
+    ext._telemetry_path = lambda: db
+    model = _KeptModel()
+    response = SimpleNamespace(usage=dict(prompt_tokens=11, completion_tokens=7, cost=0))
+
+    async def invoke():
+        return response
+
+    model.unified_turn = invoke
+    entry = SimpleNamespace(provider='chosen', preset_name='Actual')
+    hook._instrument(ext, model, entry, 'Intended', band='heavy')
+    assert asyncio.run(model.unified_turn()) is response
+    hook._instrument_kept_model(ext, model, 'Original')
+    assert asyncio.run(model.unified_turn()) is response
+    response.usage = {}
+    asyncio.run(model.unified_turn())
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute('SELECT preset,band,fallback_from_preset,input_tokens,output_tokens,cost_usd FROM calls ORDER BY id').fetchall()
+    assert rows == [('Actual', 'heavy', 'Intended', 11, 7, 0.0),
+                    ('kept-model-name', None, 'Original', 11, 7, 0.0),
+                    ('kept-model-name', None, 'Original', None, None, None)]
+    ext._telemetry_path = lambda: tmp_path
+    assert asyncio.run(model.unified_turn()) is response
+    assert track['breaker'] == [('ok', 'chosen')] + [('ok', 'keptprov')] * 3
+
+
+def test_invalid_usage_and_legacy_band(tmp_path):
+    telemetry = _repo_helper('telemetry')
+    conn = telemetry.init_db(tmp_path / 'bad.db')
+    for bad in (True, -1, float('inf'), float('nan'), '3', 10**400):
+        telemetry.record_call(conn, 'p', 'x', True, 1, None, bad, bad, bad)
+    assert not conn.execute('SELECT count(*) FROM calls WHERE input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR cost_usd IS NOT NULL').fetchone()[0]
+    conn.execute("UPDATE calls SET band='' ")
+    assert telemetry.band_preset_call_stats(conn) == {}
+    conn.close()
+
+
+
+def test_routing_disabled_preserves_cached_instrumentation_without_rebinding():
+    track = _new_track()
+    ext_mod = _load_ext(track)
+    ext = _make_ext(ext_mod)
+    kept = _KeptModel()
+    data = {'model': kept,
+            'messages': [{'role': 'user', 'id': 'delivery', 'content': 'hi'}]}
+    asyncio.run(ext.execute(call_data=data))
+    assert len(track['instrumented']) == 1
+    original_callback = kept._fake_on
+    ext_mod._plugin_cfg = lambda agent: {'enabled': False, 'jev_api_key': 'k'}
+    asyncio.run(ext.execute(call_data=data))
+    assert data['model'] is kept
+    assert kept._fake_wrapped is True
+    assert kept._fake_on is original_callback
+    assert len(track['instrumented']) == 1

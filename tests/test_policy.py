@@ -337,13 +337,21 @@ def test_alias_heavy_band_picks_high_power_not_default():
 
 
 def test_alias_follows_band_order_position():
-    # 'Fast' aliases to 'Efficient' at its own order position; the earlier
-    # listed aliasable name wins over a direct match later in the order
+    # A unique Fast alias still outranks a later exact Default.
+    entries = _messy_entries()
+    orders = {'light': ['Fast', 'Default']}
+    d = policy.resolve(_sig(cls='chat', comp=0.2), entries, band_orders=orders)
+    assert d.entry.preset_name == 'Efficient', d.reason
+
+
+def test_ambiguous_fast_skips_to_exact_efficiency_in_default_order():
     entries = _messy_entries() + [
         PoolEntry('Efficiency', 'chat', 'a0_venice', 'deepseek-v4', vision=True),
     ]
-    d = policy.resolve(_sig(cls='chat', comp=0.2), entries)
-    assert d.entry.preset_name == 'Efficient', d.reason
+    for pool in (entries, entries[::-1]):
+        d = policy.resolve(_sig(cls='chat', comp=0.2), pool)
+        assert d.entry is entries[-1]
+        assert d.rule == 'band-fallback'
 
 
 def test_alias_case_and_spacing_normalized():
@@ -393,3 +401,56 @@ def test_validate_band_orders_all_present_or_aliasable():
     missing = policy.validate_band_orders(
         orders, ['Default', 'Efficient', 'High Power'])
     assert missing == {}, missing
+
+
+def test_collision_exact_and_fallback():
+    from helpers.router import _candidates_in_band
+    entries = [PoolEntry(n, 'chat', 'p', n) for n in ('High Power', 'High-Power', 'High_Power')]
+    orders = {'heavy': ['High_Power', 'High-Power', 'High Power']}
+    assert policy.resolve(_sig(comp=1.8), entries, band_orders=orders).entry is entries[2]
+    assert _candidates_in_band(entries, orders, 'heavy') == entries[::-1]
+    sig = _fsig(comp=1.8, fit='High-Power', fit_conf=.99)
+    assert policy.resolve(sig, entries, band_orders=orders, honor_fit=True).entry is entries[1]
+
+
+def test_collision_ambiguous_alias():
+    names = ['Efficient', 'Efficiency', 'High Power', 'High-Power', 'Default']
+    orders = {'heavy': ['Fast', 'Power', 'HIGHPOWER', 'Default']}
+    assert policy.validate_band_orders(orders, names) == {'heavy': orders['heavy'][:-1]}
+    entries = [PoolEntry(n, 'chat', 'p', n) for n in names]
+    assert policy.resolve(_sig(comp=1.8), entries, band_orders=orders).entry is entries[-1]
+
+
+def test_band_id_survives_rename_and_name_reuse(tmp_path):
+    from helpers.pool import load_pool, pool_fingerprint
+    from helpers.router import _candidates_in_band
+    path = tmp_path / 'presets.yaml'
+    orders = {'heavy': ['id:alpha', 'Default']}
+    def catalog(name, other):
+        path.write_text(f'- name: Default\n  chat: {{provider: p, name: d}}\n'
+                        f'- name: Original\n  routing: {{preset_id: {other}}}\n  chat: {{provider: p, name: b}}\n'
+                        f'- name: {name}\n  routing: {{preset_id: alpha}}\n  chat: {{provider: p, name: a}}\n')
+        return load_pool(path).entries
+    entries = catalog('Renamed', 'beta')
+    assert policy.resolve(_sig(comp=1.8), entries, band_orders=orders).entry is entries[2]
+    assert _candidates_in_band(entries, orders, 'heavy')[:2] == [entries[2], entries[0]]
+    assert policy.validate_band_orders(orders, entries) == {}
+    duplicate = catalog('Renamed', 'alpha')
+    assert pool_fingerprint(entries) != pool_fingerprint(duplicate)
+    assert policy.validate_band_orders(orders, duplicate[:2]) == {'heavy': ['id:alpha']}
+    assert pool_fingerprint(entries) != pool_fingerprint(catalog('Renamed', 'gamma'))
+    assert policy.validate_band_orders(orders, duplicate) == {'heavy': ['id:alpha']}
+    assert policy.resolve(_sig(comp=1.8), duplicate, band_orders=orders).entry is duplicate[0]
+    assert policy.validate_band_orders(orders, ['id:alpha', 'Default']) == {}
+
+
+def test_pool_preset_names_prefers_stable_id(tmp_path):
+    from helpers import webui_data
+    p = tmp_path / 'presets.yaml'
+    p.write_text(chr(10).join(['- name: Renamed','  routing: {preset_id: alpha}','  chat: {provider: p, name: m}','- name: Plain','  chat: {provider: p, name: n}','']))
+    assert webui_data.pool_preset_names(p) == ['id:alpha', 'Plain']
+
+
+def test_validate_band_orders_accepts_pool_id_names():
+    orders = {'heavy': ['id:alpha', 'Plain']}
+    assert policy.validate_band_orders(orders, ['id:alpha', 'Plain']) == {}

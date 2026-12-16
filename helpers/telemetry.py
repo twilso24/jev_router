@@ -1,83 +1,102 @@
 # jev_router telemetry: SQLite routing log, one row per decision.
+import math
 import sqlite3
 import time
+from importlib import import_module
 from pathlib import Path
 
 from .policy import Decision
 from .signals import Signals
 
-SCHEMA = '''
-CREATE TABLE IF NOT EXISTS decisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL NOT NULL,
-    msg_digest TEXT NOT NULL,
-    task_class TEXT,
-    complexity REAL,
-    band TEXT,
-    vision REAL,
-    delegate REAL,
-    target TEXT,
-    reason TEXT,
-    compromise INTEGER NOT NULL DEFAULT 0,
-    session_id TEXT,
-    preset_fit TEXT,
-    profile_match TEXT,
-    fit_used INTEGER NOT NULL DEFAULT 0,
-    fit_confidence REAL
-);
-CREATE TABLE IF NOT EXISTS calls (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL NOT NULL,
-    provider TEXT NOT NULL,
-    preset TEXT NOT NULL,
-    ok INTEGER NOT NULL,
-    duration REAL NOT NULL DEFAULT 0,
-    error TEXT,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    cost_usd REAL,
-    fallback_from_preset TEXT,
-    cold_start BOOLEAN NOT NULL DEFAULT 0,
-    cold_start_ms INTEGER,
-    context_pressure BOOLEAN NOT NULL DEFAULT 0,
-    ctx_length INTEGER,
-    estimated_tokens INTEGER
-);
-'''
+SCHEMA_VERSION = 1
+# Base columns identify a supported legacy table. Only additive columns migrate.
+_BASE = {
+    'decisions': 'id ts msg_digest task_class complexity band vision delegate target reason compromise',
+    'calls': 'id ts provider preset ok duration error',
+}
+_SCHEMA = {
+    'decisions': {
+        'id': 'INTEGER PRIMARY KEY AUTOINCREMENT', 'ts': 'REAL NOT NULL',
+        'msg_digest': 'TEXT NOT NULL', 'task_class': 'TEXT', 'complexity': 'REAL',
+        'band': 'TEXT', 'vision': 'REAL', 'delegate': 'REAL', 'target': 'TEXT',
+        'reason': 'TEXT', 'compromise': 'INTEGER NOT NULL DEFAULT 0',
+        'session_id': 'TEXT', 'preset_fit': 'TEXT', 'profile_match': 'TEXT',
+        'fit_used': 'INTEGER NOT NULL DEFAULT 0', 'fit_confidence': 'REAL',
+        'rule': 'TEXT', 'reason_human': 'TEXT', 'delegation': 'TEXT',
+        'auto_exec': 'INTEGER NOT NULL DEFAULT 0', 'shadow_target': 'TEXT',
+    },
+    'calls': {
+        'id': 'INTEGER PRIMARY KEY AUTOINCREMENT', 'ts': 'REAL NOT NULL',
+        'provider': 'TEXT NOT NULL', 'preset': 'TEXT NOT NULL', 'ok': 'INTEGER NOT NULL',
+        'duration': 'REAL NOT NULL DEFAULT 0', 'error': 'TEXT',
+        'input_tokens': 'INTEGER', 'output_tokens': 'INTEGER', 'cost_usd': 'REAL',
+        'fallback_from_preset': 'TEXT', 'cold_start': 'BOOLEAN NOT NULL DEFAULT 0',
+        'cold_start_ms': 'INTEGER', 'context_pressure': 'BOOLEAN NOT NULL DEFAULT 0',
+        'ctx_length': 'INTEGER', 'estimated_tokens': 'INTEGER', 'band': 'TEXT',
+    },
+}
+
+
+def default_db_path() -> Path:
+    """Resolve telemetry at use time; only the writer creates the directory."""
+    try:
+        # Optional framework module, distinct from the plugin-local helpers.
+        files = import_module('helpers.files')
+        base = Path(files.get_abs_path('tmp'))
+    except Exception:
+        base = Path(__file__).resolve().parents[1]
+        # Standalone report.py loads the plugin as top-level helpers, masking
+        # framework helpers. Recover the framework root for standard installs.
+        if __package__ == 'helpers' and base.parent.parent.name == 'usr' and (
+                base.parent.name in ('plugins', 'projects')):
+            base = base.parents[2] / 'tmp'
+    return base / 'jev_router_telemetry.db'
+
+
+def _version(conn):
+    version = conn.execute('PRAGMA user_version').fetchone()[0]
+    if version not in (0, SCHEMA_VERSION):
+        raise sqlite3.DatabaseError('Unsupported telemetry schema version')
+    return version
+
+
+def _migrate(conn):
+    # Recheck after acquiring the cross-process lock: another opener may have won.
+    conn.execute('BEGIN IMMEDIATE')
+    if _version(conn) == SCHEMA_VERSION:
+        return
+    for table, columns in _SCHEMA.items():
+        definitions = ', '.join(f'{key} {decl}' for key, decl in columns.items())
+        conn.execute(f'CREATE TABLE IF NOT EXISTS {table} ({definitions})')
+        existing = {r['name'] for r in conn.execute(f'PRAGMA table_info({table})')}
+        if not existing.issuperset(_BASE[table].split()):
+            raise sqlite3.DatabaseError('Unrecognized legacy telemetry schema')
+        for key, decl in columns.items():
+            if key not in existing:
+                conn.execute(f'ALTER TABLE {table} ADD COLUMN {key} {decl}')
+    conn.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
 def init_db(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(Path(path))
-    conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
-    _ensure_column(conn, 'decisions', 'session_id', 'TEXT')
-    _ensure_column(conn, 'decisions', 'preset_fit', 'TEXT')
-    _ensure_column(conn, 'decisions', 'profile_match', 'TEXT')
-    _ensure_column(conn, 'decisions', 'fit_used',
-                   'INTEGER NOT NULL DEFAULT 0')
-    _ensure_column(conn, 'decisions', 'fit_confidence', 'REAL')
-    _ensure_column(conn, 'decisions', 'rule', 'TEXT')
-    _ensure_column(conn, 'decisions', 'reason_human', 'TEXT')
-    _ensure_column(conn, 'decisions', 'delegation', 'TEXT')
-    _ensure_column(conn, 'decisions', 'auto_exec', 'INTEGER NOT NULL DEFAULT 0')
-    _ensure_column(conn, 'decisions', 'shadow_target', 'TEXT')
-    _ensure_column(conn, 'calls', 'fallback_from_preset', 'TEXT')
-    _ensure_column(conn, 'calls', 'band', 'TEXT')
-    _ensure_column(conn, 'calls', 'cold_start', 'INTEGER NOT NULL DEFAULT 0')
-    _ensure_column(conn, 'calls', 'cold_start_ms', 'INTEGER')
-    _ensure_column(conn, 'calls', 'context_pressure', 'INTEGER NOT NULL DEFAULT 0')
-    _ensure_column(conn, 'calls', 'ctx_length', 'INTEGER')
-    _ensure_column(conn, 'calls', 'estimated_tokens', 'INTEGER')
-    conn.commit()
-    return conn
-
-
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str,
-                   decl: str) -> None:
-    """Legacy-DB migration: add a column when an existing table lacks it."""
-    cols = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
-    if column not in cols:
-        conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {decl}')
+    path = Path(path)
+    try:
+        original = path.stat()
+    except FileNotFoundError:
+        original = None
+    conn = sqlite3.connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        identity = original or path.stat()
+        if _version(conn) == 0:
+            _migrate(conn)
+        current = path.stat()
+        if (identity.st_dev, identity.st_ino) != (current.st_dev, current.st_ino):
+            raise sqlite3.DatabaseError('Telemetry database replaced during open')
+        conn.commit()
+        return conn
+    except BaseException:
+        conn.close()  # SQLite rolls back uncommitted schema and version together.
+        raise
 
 
 def record_decision(
@@ -162,7 +181,7 @@ def record_call(
          _int_or_none(input_tokens), _int_or_none(output_tokens),
          _float_or_none(cost_usd),
          str(fallback_from_preset) if fallback_from_preset else None,
-         band,
+         band or None,
          1 if cold_start else 0,
          _int_or_none(cold_start_ms),
          1 if context_pressure else 0,
@@ -173,20 +192,15 @@ def record_call(
 
 
 def _int_or_none(value) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return value if type(value) is int and 0 <= value < 2**63 else None
 
 
 def _float_or_none(value) -> float | None:
-    if value is None:
+    if type(value) not in (int, float) or value < 0:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
         return None
 
 
@@ -328,7 +342,7 @@ def band_preset_call_stats(conn: sqlite3.Connection, limit: int = 200) -> dict:
     Returns {band: {preset: {'ok': n, 'fail': n}}}.
     """
     cur = conn.execute(
-        "SELECT band, preset, ok FROM calls WHERE band IS NOT NULL "
+        "SELECT band, preset, ok FROM calls WHERE NULLIF(TRIM(band), '') IS NOT NULL "
         'ORDER BY id DESC LIMIT ?',
         (int(limit),))
     stats: dict = {}

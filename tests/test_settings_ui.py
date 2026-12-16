@@ -148,14 +148,14 @@ def test_config_html_session_label_is_derived_view_only():
     assert 'stops collection' not in lowered and 'no longer collect' not in lowered, block
 
 
-def test_config_html_shadow_label_reports_unavailable_not_active_collection():
-    """T7: shadow has no independent prediction producer; label must say unavailable."""
+def test_shadow_controls_require_separate_consent():
     html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
-    block = html.split('for="jev-obs-shadow"', 1)[1][:700]
-    lowered = block.lower()
-    assert 'unavailable' in lowered, block
-    assert 'no predictions are fabricated' in lowered or 'retained' in lowered, block
-    assert 'log predicted' not in lowered and 'collect' not in lowered, block
+    for key in ('shadow_collection', 'shadow_fraction', 'shadow_capacity', 'shadow_orders'):
+        assert 'config.' + key in html
+    assert 'Currently no routing path' not in html
+    panel = _read(PLUGIN_ROOT / 'webui' / 'jev-router-panel.html')
+    for word in ('routing_shadow', 'disagreement_rate', 'No data', 'historical'):
+        assert word in panel
 
 
 def test_routing_session_preserves_auth_and_csrf():
@@ -188,3 +188,33 @@ def test_routing_session_unavailable_reports_unavailable_flag(monkeypatch):
     assert out['sessions'] == []
 
 
+
+
+def test_config_html_switching_is_independent_with_effective_text():
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    assert 'Requires delegation mode auto' not in html
+    assert 'Independent of delegation mode' in html
+    # effective value shown next to the toggle (Alpine x-text on the live config)
+    assert 'id="jev-dyn-effective"' in html
+    assert "config.dynamic_switch_enabled" in html
+    assert 'switching on' in html.lower() or 'switching off' in html.lower()
+
+
+def test_switch_label_matches_runtime():
+    import html
+    import re
+    import subprocess
+    from usr.plugins.jev_router.helpers.dynamic_switch import should_dynamic_switch
+
+    template = _read(PLUGIN_ROOT / 'webui/config.html')
+    expr = html.unescape(re.search(r'id="jev-dyn-effective"[^>]*x-text="([^"]+)"', template)[1])
+    base = dict(enabled=True, dynamic_switch_enabled=True)
+    rows = [base, {}, base | dict(delegation_mode='AUTO')]
+    for version in [None, 1]:
+        for mode in ['advise', 'auto']:
+            cfg = dict(base, delegation_mode=mode, switch_policy_version=version)
+            rows.extend([cfg, dict(cfg, enabled=False), dict(cfg, dynamic_switch_enabled=False),
+                         dict(cfg, dynamic_switch_threshold='bad')])
+    js = 'const rows = ' + json.dumps(rows) + ';console.log(JSON.stringify(rows.map(config => (' + expr + '))))'
+    labels = json.loads(subprocess.check_output(['node', '-e', js], text=True))
+    assert labels == ['Switching on' if should_dynamic_switch(c) else 'Switching off' for c in rows]

@@ -1,8 +1,5 @@
-# Guard (Panel Copy Consistency from memory): the canvas panel renders only
-# when there is exactly ONE byte-identical fragment and nothing stale shadows
-# it. This test pins the canonical bodies; deployment-side checks live in
-# the sync checklist (deployed copies are outside this repo).
 import hashlib
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,11 +19,14 @@ def test_canonical_panel_and_config_exist_and_nonempty():
     assert CANONICAL_CONFIG.exists() and CANONICAL_CONFIG.stat().st_size > 100
 
 
-def test_canonical_panel_copies_are_byte_identical():
-    "The canonical inner panel and its plugin snapshot must remain identical."
-    copies = [CANONICAL_PANEL, ROOT / 'plugin' / 'webui' / 'jev-router-panel.html']
-    assert all(p.exists() for p in copies), 'canonical panel copy missing'
-    assert {_sha(p) for p in copies} == {_sha(CANONICAL_PANEL)}
+def test_canvas_and_modal_resolve_one_canonical_panel():
+    registrar = (ROOT / 'extensions/webui/right_canvas_register_surfaces'
+                 / 'register-jev-router.js')
+    canonical = '/plugins/jev_router/' + CANONICAL_PANEL.relative_to(ROOT).as_posix()
+    canvas_paths = re.findall(r'<x-component\s+[^>]*?path="([^"]+)"', CANVAS_PANEL.read_text())
+    modal_paths = re.findall(r"modalPath:\s*['\"]([^'\"]+)['\"]", registrar.read_text())
+    assert canvas_paths == modal_paths == [canonical]
+    assert CANONICAL_PANEL.read_text().count('<div class="jev-panel">') == 1
 
 
 def test_plugin_snapshot_panel_matches_canonical():

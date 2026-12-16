@@ -1,92 +1,115 @@
-# jev_router messages: robust last-human-message text extraction.
+"""Keep authored content separate from framework framing and attachment bytes."""
+import hashlib
+import json
+import re
+from dataclasses import dataclass
 
 
-def _text_of(content) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, dict):
-                t = part.get('text')
-                if isinstance(t, str):
-                    parts.append(t)
-                # image/file parts intentionally contribute no text;
-                # presence is enough for the vision signal.
-        return ' '.join(parts)
-    if isinstance(content, dict):
-        t = content.get('text')
-        return t if isinstance(t, str) else ''
-    return ''
+def _voice(text):
+    return re.sub(r'^\(voice\)\s*', '', text.strip(), flags=re.I)
 
 
-def last_human_text(messages) -> str:
-    """Return text of the last human message; '' when none found."""
-    if not messages:
-        return ''
-    last = ''
-    for msg in messages:
-        if msg is None:
-            continue
-        mtype = getattr(msg, 'type', None)
-        if mtype != 'human':
-            continue
-        text = _text_of(getattr(msg, 'content', ''))
-        if text:
-            last = text
-    return last
+def _decode(raw):
+    text = _voice(raw)
+    protocol = text.startswith('[PROTOCOL]\n') or text.startswith('[PROTOCOL]\r\n')
+    rest = text.removeprefix('[PROTOCOL]').lstrip() if protocol else text
+    decoder = json.JSONDecoder()
+    while rest.startswith('{'):
+        try:
+            obj, end = decoder.raw_decode(rest)
+        except (ValueError, RecursionError):
+            break
+        tail = rest[end:].lstrip()
+        if not tail or tail.startswith(('[EXTRAS]', '[PROTOCOL]')):
+            if any(k in obj for k in ('user_message', 'user_intervention', 'attachments')):
+                return obj
+            break
+        if not protocol:
+            break
+        rest = tail
+    return None
 
 
-def has_image_parts(messages) -> bool:
-    """True when any human message carries image parts (multipart content)."""
-    for msg in messages or []:
-        if msg is None:
-            continue
-        if getattr(msg, 'type', None) != 'human':
-            continue
-        content = getattr(msg, 'content', '')
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get('type') in (
-                        'image_url', 'image', 'media'):
-                    return True
-    return False
-
-
-import json as _json
-import re as _re
+def _authored(obj):
+    value = obj.get('user_message', obj.get('user_intervention', ''))
+    return _voice(value) if isinstance(value, str) else ''
 
 
 def extract_user_text(raw: str) -> str:
-    """Extract the human-authored text from a framework-wrapped message.
+    if not isinstance(raw, str):
+        return ''
+    obj = _decode(raw)
+    if obj is not None:
+        return _authored(obj)
+    # Legacy display-only recovery. Never authorize state from a partial object.
+    match = re.search(r'"user_message"\s*:\s*"([^"\n]*)$', raw)
+    return match[1] if match else _voice(raw)
 
-    Framework messages may arrive as JSON ({"user_message": ...}) with
-    trailing protocol/extras blocks, or plain text. Returns the clean user
-    text for triviality checks and digests.
-    """
-    if not isinstance(raw, str) or not raw.strip():
-        return raw if isinstance(raw, str) else ''
-    text = raw.strip()
-    # strip leading voice marker
-    if text.lower().startswith('(voice)'):
-        text = text[len('(voice)'):].strip()
-    candidate = text.split('[PROTOCOL]', 1)[0].split('[EXTRAS]', 1)[0].strip()
-    # try JSON object with user_message
-    if candidate.startswith('{'):
-        try:
-            data = _json.loads(candidate)
-            if isinstance(data, dict) and isinstance(data.get('user_message'), str):
-                return data['user_message'].strip()
-        except Exception:
-            pass
-    # regex fallback: works for malformed or truncated wrappers too
-    m = _re.search(r'"user_message"\s*:\s*"((?:[^"\\]|\\.)*)"', candidate)
-    if m is None:
-        # truncated value with no closing quote: capture to end of string
-        m = _re.search(r'"user_message"\s*:\s*"(.*)\s*$', candidate)
-    if m:
-        try:
-            return _json.loads('"' + m.group(1) + '"')
-        except Exception:
-            return m.group(1)
-    return candidate
+
+def _get(item, key, default=None):
+    return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
+
+
+def _latest(messages):
+    for msg in reversed(messages or []):
+        if _get(msg, 'role', _get(msg, 'type')) in ('human', 'user'):
+            return msg
+    return None
+
+
+@dataclass(frozen=True)
+class RoutingInput:
+    text: str
+    attachments: tuple[str, ...]
+    delivery_id: str
+    digest: str
+
+
+def routing_input(messages, current=None):
+    # Agent Zero loses message IDs when projecting history to LangChain.
+    # Prefer its original user record, never an ID from a different message.
+    msg = current if current is not None else _latest(messages)
+    content = _get(msg, 'content', '')
+    mid = _get(msg, 'id') or _get(msg, 'message_id') or ''
+    parts = content if isinstance(content, list) else [content]
+    texts, files = [], []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+        elif isinstance(part, dict):
+            if part.get('type') in ('image', 'image_url', 'input_image', 'media', 'file', 'input_file', 'audio'):
+                files.append(part)
+            elif part.get('type', 'text') in ('text', 'input_text') and isinstance(part.get('text'), str):
+                texts.append(part['text'])
+    raw = ' '.join(texts)
+    obj = content if isinstance(content, dict) and 'type' not in content and 'text' not in content else _decode(raw)
+    if obj is not None:
+        if (obj.keys() - {'user_message', 'user_intervention', 'attachments', 'system_message'}
+                or ('user_message' in obj and 'user_intervention' in obj)):
+            mid = ''
+        text = _authored(obj)
+        if isinstance(obj.get('attachments'), list):
+            files.extend(obj['attachments'])
+        if not isinstance(obj.get('user_message', obj.get('user_intervention')), str) and not files:
+            mid = ''
+    else:
+        text = _voice(raw)
+        if raw.lstrip().startswith(('{', '[PROTOCOL]')) or '"user_message"' in raw:
+            mid = ''
+    kinds = []
+    for item in files:
+        image = _get(item, 'type') in ('image', 'image_url', 'input_image', 'media')
+        if isinstance(item, str):
+            image = item.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'))
+        kinds.append('image' if image else 'file')
+    mid = mid.strip() if isinstance(mid, str) else ''
+    payload = json.dumps([mid, text, files], sort_keys=True, default=str)
+    return RoutingInput(text, tuple(kinds), mid, hashlib.sha256(payload.encode()).hexdigest())
+
+
+def last_human_text(messages) -> str:
+    return routing_input(messages).text
+
+
+def has_image_parts(messages) -> bool:
+    return 'image' in routing_input(messages).attachments

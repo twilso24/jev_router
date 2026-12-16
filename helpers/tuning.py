@@ -1,32 +1,15 @@
 # jev_router tuning: telemetry-driven band-order suggestions and safe,
 # partial policy writes so route tuning is a repeatable one-click step.
-import os
-import tempfile
-import threading
+from os.path import samestat
+from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
+from threading import Lock
 
 import yaml
 
 from .policy import BANDS, DEFAULT_BAND_ORDERS, load_band_orders
-
-_POLICY_LOCK = threading.Lock()
-
-
-def _atomic_yaml_write(p: Path, data: dict) -> bool:
-    """Write YAML via unique tmp file + os.replace; clean up on failure."""
-    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), suffix='.yaml.tmp')
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, 'w') as f:
-            yaml.safe_dump(data, f, sort_keys=False)
-        os.replace(tmp, p)
-        return True
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return False
+from .policy_store import _POLICY_LOCK, try_edit
 
 
 MIN_EVIDENCE_CALLS = 10
@@ -124,42 +107,7 @@ def suggest_band_orders(current: dict, pool_presets: list,
 
 
 def write_band_orders(path, band_orders: dict) -> bool:
-    """Merge band_orders into routing-policy.yaml, preserving every other
-    key (provider_rules, schedules, ...).
-
-    Rejects unknown bands and empty/non-list orders without touching the
-    file. Writes atomically (tmp + replace). Returns True on success.
-    """
-    try:
-        raw = band_orders if isinstance(band_orders, dict) else {}
-        if not raw:
-            return False
-        updates = {}
-        for band, val in raw.items():
-            if band not in BANDS:
-                return False
-            if not isinstance(val, list) or not val:
-                return False
-            names = [str(x).strip() for x in val if str(x).strip()]
-            if not names:
-                return False
-            updates[band] = names
-        if not updates:
-            return False
-        with _POLICY_LOCK:
-            p = Path(path)
-            data = {}
-            if p.exists():
-                loaded = yaml.safe_load(p.read_text())
-                if isinstance(loaded, dict):
-                    data = loaded
-            existing = data.get('band_orders')
-            merged = dict(existing) if isinstance(existing, dict) else {}
-            merged.update(updates)
-            data['band_orders'] = merged
-            return _atomic_yaml_write(p, data)
-    except Exception:
-        return False
+    return try_edit(path, 'write_band_orders', band_orders=band_orders)
 
 
 def read_auto_tune(path) -> bool:
@@ -173,7 +121,8 @@ def read_auto_tune(path) -> bool:
         p = Path(path)
         if not p.exists():
             return False
-        data = yaml.safe_load(p.read_text())
+        from .policy_store import read_policy
+        data = read_policy(p).policy
         if not isinstance(data, dict):
             return False
         if 'auto_tune' not in data:
@@ -185,19 +134,7 @@ def read_auto_tune(path) -> bool:
 
 
 def write_auto_tune(path, enabled: bool) -> bool:
-    """Persist auto_tune flag; preserves all other keys. Atomic."""
-    try:
-        with _POLICY_LOCK:
-            p = Path(path)
-            data = {}
-            if p.exists():
-                loaded = yaml.safe_load(p.read_text())
-                if isinstance(loaded, dict):
-                    data = loaded
-            data['auto_tune'] = bool(enabled)
-            return _atomic_yaml_write(p, data)
-    except Exception:
-        return False
+    return try_edit(path, 'set_auto_tune', enabled=enabled)
 
 
 def read_pinned_bands(path) -> dict:
@@ -210,7 +147,8 @@ def read_pinned_bands(path) -> dict:
         p = Path(path)
         if not p.exists():
             return {}
-        data = yaml.safe_load(p.read_text())
+        from .policy_store import read_policy
+        data = read_policy(p).policy
         if not isinstance(data, dict):
             return {}
         raw = data.get('pinned_bands')
@@ -222,26 +160,11 @@ def read_pinned_bands(path) -> dict:
 
 
 def write_pin(path, band: str, pinned: bool) -> bool:
-    """Set pinned_bands[band]; rejects unknown bands; preserves all other
-    keys. Atomic tmp+replace. Returns True on success.
-    """
-    try:
-        if band not in BANDS:
-            return False
-        with _POLICY_LOCK:
-            p = Path(path)
-            data = {}
-            if p.exists():
-                loaded = yaml.safe_load(p.read_text())
-                if isinstance(loaded, dict):
-                    data = loaded
-            pins = data.get('pinned_bands')
-            pins = dict(pins) if isinstance(pins, dict) else {}
-            pins[str(band)] = bool(pinned)
-            data['pinned_bands'] = pins
-            return _atomic_yaml_write(p, data)
-    except Exception:
-        return False
+    return try_edit(path, 'set_pin', band=band, pinned=pinned)
+
+
+_rankings = OrderedDict()
+_ranking_lock = Lock()
 
 
 def effective_band_orders(policy_path, telemetry_path=None,
@@ -256,31 +179,40 @@ def effective_band_orders(policy_path, telemetry_path=None,
         orders = load_band_orders(policy_path)
         if not read_auto_tune(policy_path):
             return orders, False
-        stats = {}
-        band_stats = None
-        if telemetry_path is not None:
-            from . import telemetry as tel_mod
-            tp = Path(telemetry_path)
-            if tp.exists():
-                conn = tel_mod.init_db(tp)
-                try:
-                    stats = tel_mod.preset_call_stats(conn, limit=limit)
-                    band_stats = tel_mod.band_preset_call_stats(conn,
-                                                                limit=limit)
-                finally:
-                    conn.close()
-        # Band-mode ALWAYS when a telemetry DB was opened - even an empty
-        # band_stats ({}: no banded rows yet) must keep file orders, never
-        # degrade to global ranking (that was the Default-everywhere bug).
-        # Global mode only when the kwarg is omitted (band_stats stays None
-        # because no telemetry path was provided).
-        suggested = suggest_band_orders(
-            orders, list(pool_presets or []), stats,
-            band_preset_stats=band_stats)
         pins = read_pinned_bands(policy_path)
+        pool = tuple(str(p) for p in (pool_presets or ()))
+        key = None
+        band_stats = {}
+        if telemetry_path is not None and Path(telemetry_path).exists():
+            from . import telemetry
+            path = Path(telemetry_path)
+            identity = path.stat()
+            with closing(telemetry.init_db(path)) as conn:
+                # Calls are append-only. Read the high-water mark and evidence
+                # in one snapshot so a concurrent outcome cannot mix revisions.
+                conn.execute('BEGIN')
+                revision = conn.execute('SELECT MAX(id) FROM calls').fetchone()[0]
+                if not samestat(identity, path.stat()):
+                    return orders, False
+                key = (path.absolute(), identity.st_dev, identity.st_ino, revision, int(limit),
+                       tuple((b, tuple(orders.get(b, ())), pins.get(b, False))
+                             for b in BANDS), pool, MIN_EVIDENCE_CALLS)
+                with _ranking_lock:
+                    cached = _rankings.get(key)
+                    if cached is not None:
+                        _rankings.move_to_end(key)
+                        return {b: list(names) for b, names in cached}, True
+                band_stats = telemetry.band_preset_call_stats(conn, limit=limit)
+        suggested = suggest_band_orders(orders, pool, {}, band_preset_stats=band_stats)
         for band, pin in pins.items():
             if pin and band in suggested:
                 suggested[band] = orders.get(band) or suggested[band]
+        if key is not None:
+            frozen = tuple((b, tuple(names)) for b, names in suggested.items())
+            with _ranking_lock:
+                _rankings[key] = frozen
+                if len(_rankings) > 32:
+                    _rankings.popitem(last=False)
         return suggested, True
     except Exception:
         try:

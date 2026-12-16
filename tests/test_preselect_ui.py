@@ -64,9 +64,12 @@ def _install_stubs():
     fake_settings.get_settings = lambda: {'agent_profile': 'agent0'}
     sys.modules['helpers.settings'] = fake_settings
 
+    fake_projects = types.ModuleType('helpers.projects')
+    fake_projects.get_context_project_name = lambda context: 'alpha'
+    sys.modules['helpers.projects'] = fake_projects
     fake_subagents = types.ModuleType('helpers.subagents')
     fake_subagents.get_agents_list = lambda project_name=None: [
-        SimpleNamespace(name=n) for n in ('default', 'developer', 'researcher', 'hacker', 'agent0')]
+        SimpleNamespace(name=n, enabled=True, description=n) for n in ('default', 'developer', 'researcher', 'hacker', 'agent0')]
     sys.modules['helpers.subagents'] = fake_subagents
 
     fake_init = types.ModuleType('initialize')
@@ -86,13 +89,27 @@ def _install_stubs():
     sys.modules['helpers.state_monitor_integration'] = fake_smi
 
     fake_sdk = types.ModuleType('typesafe_sdk')
-    fake_sdk.AsyncTypeSafeClient = lambda **kw: object()
+    import asyncio
+    fake_sdk.RetryPolicy = SimpleNamespace
+    class Client:
+        def __init__(self, **kw):
+            self.owner = asyncio.get_running_loop()
+            calls['retries'] = kw['retry'].max_retries
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            assert asyncio.get_running_loop() is self.owner
+            calls['closed'] = calls.get('closed', 0) + 1
+
+    fake_sdk.AsyncTypeSafeClient = Client
     sys.modules['typesafe_sdk'] = fake_sdk
 
     fake_jev = types.ModuleType('usr.plugins.jev_router.helpers.jev')
     async def fake_query(client, msg_state, questions, model, **kw):
         calls['query'] += 1
-        return {'answers': {'task_class': {'choice': 'coding', 'confidence': 0.9}},
+        return {'answers': {'profile': {'choice': 'developer', 'confidence': 0.9}, 'task_class': {'choice': 'coding', 'confidence': 0.9}},
                 'model': 'jev-latest', 'usage': {}}
     fake_jev.query = fake_query
     fake_jev.resolve_api_key = lambda cfg, env=None: str((cfg or {}).get('jev_api_key') or '')
@@ -134,9 +151,13 @@ def test_fresh_chat_swaps_profile():
     ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
     ext.agent = agent
     _run(ext)
+    assert calls.get('closed') == 1 and calls.get('retries') == 0
     assert calls['query'] == 1, calls
     assert calls['initialize'] and calls['initialize'][0].get('agent_profile') == 'developer', calls
     assert ctx.config is not None and ctx.agent0.config.profile == 'developer'
+    selection = ctx.get_data('jev_profile_selection')
+    assert selection['origin'] == 'preselected' and selection['profile'] == 'developer'
+    assert selection['revision'] and selection['delivery']
     assert calls['saved'] == 1 and calls['dirty'], calls
 
 
@@ -239,7 +260,7 @@ def test_swap_error_log_keeps_exception_line():
         lambda override_settings=None: (_ for _ in ()).throw(RuntimeError('boom')))
     mod = _load()
     msgs = []
-    mod._dbg = lambda msg: msgs.append(msg)
+    mod._dbg = lambda msg: msgs.append(msg() if callable(msg) else msg)
     agent, ctx = _make(mod)
     ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
     ext.agent = agent
@@ -276,7 +297,7 @@ def test_profile_decision_record_observes_verified_application():
     calls = _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, = _make(mod)
     ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
     ext.agent = agent
@@ -338,7 +359,7 @@ def test_preselect_init_failure_records_failed_and_actual_profile():
     _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx = _make(mod)
     sys.modules['initialize'].initialize_agent = (
         lambda override_settings=None: (_ for _ in ()).throw(RuntimeError('boom')))
@@ -367,7 +388,7 @@ def test_preselect_agent0_fallback_records_retained_with_error_reason():
     sys.modules['usr.plugins.jev_router.helpers.jev'].query = fail
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx = _make(mod)
     ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
     ext.agent = agent
@@ -395,7 +416,7 @@ def test_preselect_manual_and_disabled_controls_emit_noop():
             lambda name, agent=None, _cfg=cfg, **kw: dict(_cfg) if name == 'jev_router' else {})
         mod = _load()
         msgs = []
-        mod._dbg = msgs.append
+        mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
         agent, ctx = _make(mod, profile=profile)
         ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
         ext.agent = agent
@@ -415,7 +436,7 @@ def test_preselect_no_id_fallback_is_explicitly_best_effort():
     _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx = _make(mod)
     ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
     ext.agent = agent
@@ -426,3 +447,50 @@ def test_preselect_no_id_fallback_is_explicitly_best_effort():
     assert len(events) == 1, msgs
     assert events[0]['delivery_identity_source'] == 'context_text_fallback'
     assert events[0]['deduplication_scope'] == 'best_effort_context_text'
+
+
+def test_project_specialist_offer_and_revocation():
+    for revoke in (False, True):
+        calls = _install_stubs()
+        mod = _load()
+        agent, ctx = _make(mod)
+        ext = mod.JevPreselectUi.__new__(mod.JevPreselectUi)
+        ext.agent = agent
+        rows = [SimpleNamespace(name=n, description=d, enabled=e) for n,d,e in (
+            ('agent0', 'General', True), ('atlas', 'Maps and geography', True),
+            ('developer', 'Private', False))]
+        scopes = []
+        def registry(project_name=None):
+            scopes.append(project_name)
+            return rows
+        sys.modules['helpers.subagents'].get_agents_list = registry
+        offers = []
+        async def query(client, state, questions, model):
+            offers.append((state, questions))
+            rows[1].enabled = not revoke
+            return {'answers': {'profile': {'choice': 'atlas', 'confidence': 0.95}}}
+        sys.modules['usr.plugins.jev_router.helpers.jev'].query = query
+        _run(ext, 'Map the coast')
+        assert scopes == ['alpha', 'alpha']
+        assert len(offers) == 1 and 'Maps and geography' in str(offers[0][0])
+        assert 'Private' not in str(offers) and 'developer' not in offers[0][1]['profile']['criteria']
+        assert agent.config.profile == ('agent0' if revoke else 'atlas')
+        assert len(calls['initialize']) == int(not revoke)
+
+
+def test_request_message_id_recovers_delivery(monkeypatch):
+    from flask import Flask
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx = _make(mod)
+    ext = mod.JevPreselectUi(agent=agent)
+    ctx.data[mod._SEEN_KEY] = {'first': True}
+    app = Flask(__name__)
+    calls['query'] = 0
+    with app.test_request_context('/api/message', method='POST',
+                                   json={'text': 'Map the coast please',
+                                         'context': ctx.id,
+                                         'message_id': 'first'}):
+        asyncio.run(ext.execute(data={'message': 'Map the coast please',
+                                      'attachment_paths': []}))
+    assert calls['query'] == 0

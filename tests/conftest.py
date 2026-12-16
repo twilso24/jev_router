@@ -33,7 +33,7 @@ import _pytest.python as _pp
 def _polluted(name: str) -> bool:
     """Namespaces test files fight over: `helpers` (plugin regular pkg vs
     framework namespace pkg), `usr`/`plugins`/`python` (stubbed modules)."""
-    return name.split('.', 1)[0] in {'helpers', 'usr', 'plugins', 'python'}
+    return name.split('.', 1)[0] in {'helpers', 'usr', 'plugins', 'python', 'typesafe_sdk'}
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent

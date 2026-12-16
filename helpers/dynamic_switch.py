@@ -15,15 +15,6 @@ DEFAULT_THRESHOLD = 0.7
 DEFAULT_CONSECUTIVE = 2
 DEFAULT_COOLDOWN_SECONDS = 30.0
 
-# Only classes that have a real subordinate profile (mirrors preselect).
-TASK_TO_PROFILE = {
-    'coding': 'developer',
-    'research': 'researcher',
-    'security': 'hacker',
-    'testing': 'test-engineer',
-}
-
-
 def _finite(value, fallback: float) -> float:
     """Coerce to a finite float; any malformed/NaN/inf value falls back."""
     try:
@@ -48,6 +39,23 @@ def _confidence_or_none(value) -> float | None:
     return number
 
 
+def migrate_switch_settings(settings: dict) -> dict:
+    """Convert only complete, explicit legacy pairs. Never materialize inheritance."""
+    result = dict(settings)
+    enabled = settings.get('dynamic_switch_enabled')
+    mode = settings.get('delegation_mode')
+    if ('switch_policy_version' not in settings and isinstance(enabled, bool)
+            and mode in ('auto', 'advise')):
+        result.update(switch_policy_version=1,
+                      dynamic_switch_enabled=enabled and mode == 'auto')
+    return result
+
+
+def _independent(cfg):
+    version = cfg.get('switch_policy_version')
+    return type(version) is int and version == 1
+
+
 def should_dynamic_switch(cfg: dict) -> bool:
     """True when automatic dynamic switching is enabled and configured.
 
@@ -57,7 +65,7 @@ def should_dynamic_switch(cfg: dict) -> bool:
     try:
         if not (bool(cfg.get('enabled'))
                 and bool(cfg.get('dynamic_switch_enabled'))
-                and str(cfg.get('delegation_mode') or '').lower() == 'auto'):
+                and (_independent(cfg) or str(cfg.get('delegation_mode') or '').lower() == 'auto')):
             return False
         if cfg.get('dynamic_switch_threshold') is not None:
             float(cfg.get('dynamic_switch_threshold'))
@@ -67,10 +75,10 @@ def should_dynamic_switch(cfg: dict) -> bool:
 
 
 def profile_for(task_class: str, profiles: list) -> str | None:
-    """Map task_class to a profile that actually exists; else None."""
-    target = TASK_TO_PROFILE.get(task_class)
-    if target and target in (profiles or []):
-        return target
+    """Match a task to the sole permitted profile declaring its capability."""
+    from .profile_catalog import Catalog
+    if isinstance(profiles, Catalog):
+        return profiles.match(task_class)
     return None
 
 
@@ -129,6 +137,126 @@ class DynamicSwitchOutcome:
         }
 
 
+SELECTION_KEY = 'jev_profile_selection'
+PENDING_SELECTION_KEY = 'jev_pending_profile_selection'
+CONFIG_SELECTION_KEY = '_jev_profile_selection'
+
+
+def selection_record(origin, profile, delivery, catalog):
+    return {
+        'origin': origin, 'profile': profile, 'delivery': delivery[1],
+        'delivery_source': delivery[0], 'revision': catalog.revision,
+    }
+
+
+def record_selection(context, origin, profile, delivery, catalog):
+    context.set_data(
+        SELECTION_KEY, selection_record(origin, profile, delivery, catalog))
+
+
+def stage_pending_selection(data, origin, profile, delivery, catalog):
+    data[PENDING_SELECTION_KEY] = selection_record(
+        origin, profile, delivery, catalog)
+
+
+def claim_pending_selection(agent):
+    config = getattr(agent, 'config', None)
+    additional = getattr(config, 'additional', None)
+    if not isinstance(additional, dict):
+        return False
+    pending = additional.pop(CONFIG_SELECTION_KEY, None)
+    if pending is None or getattr(agent, 'number', 1) != 0:
+        return False
+    context = getattr(agent, 'context', None)
+    if (not isinstance(pending, dict)
+            or getattr(config, 'profile', None) != pending.get('profile')
+            or context.get_data(SELECTION_KEY) is not None):
+        return False
+    context.set_data(SELECTION_KEY, pending)
+    return True
+
+
+def request_message_id():
+    """Recover the delivery ID from the ambient HTTP request.
+
+    api/message.py forwards only message/attachment_paths to user_message_ui,
+    but the Flask request is still active, so the ID can be read there.
+    """
+    try:
+        from flask import request, has_request_context
+        if not has_request_context():
+            return ''
+        body = request.get_json(silent=True)
+        value = body.get('message_id') if isinstance(body, dict) else None
+        if value is None:
+            value = request.form.get('message_id')
+        value = '' if value is None else str(value).strip()
+        return value
+    except Exception:
+        return ''
+
+
+def logged_message_id(context, message_id):
+    """True when this delivery ID already appears in the chat log."""
+    if not message_id:
+        return False
+    try:
+        logs = getattr(getattr(context, 'log', None), 'logs', None) or []
+    except Exception:
+        return False
+    for entry in logs:
+        if (getattr(entry, 'type', None) == 'user'
+                and getattr(entry, 'id', None) == message_id):
+            return True
+    return False
+
+
+AUTO_SELECTION_ORIGINS = ('preselected', 'dynamic', 'framework_default')
+
+
+def manual_change_detected(selection, current):
+    """True when an automatic selection no longer matches the live profile.
+
+    The only party that can change context.config.profile after an automatic
+    selection is the user (or the framework on the user's behalf), so a
+    mismatch means a manual change must lock the profile.
+    """
+    if not isinstance(selection, dict) or not current:
+        return False
+    return (selection.get('origin') in AUTO_SELECTION_ORIGINS
+            and selection.get('profile') != current)
+
+
+def record_manual_selection(context, profile, previous=None):
+    prev = previous if isinstance(previous, dict) else {}
+    context.set_data(SELECTION_KEY, {
+        'origin': 'manual',
+        'profile': profile,
+        'delivery': prev.get('delivery') or '',
+        'delivery_source': prev.get('delivery_source') or 'manual_change',
+        'revision': prev.get('revision') or '',
+    })
+
+
+def clear_streak(state):
+    """Return a state copy with pending automatic-switch evidence cleared."""
+    if not isinstance(state, dict):
+        return None
+    cleared = dict(state)
+    cleared['streak'] = 0
+    cleared['task_class'] = None
+    cleared['profile'] = None
+    return cleared
+
+
+def selection_locked(selection, current):
+    if selection is None:
+        return False
+    return (not isinstance(selection, dict) or selection.get('profile') != current
+            or selection.get('origin') not in ('preselected', 'dynamic', 'framework_default')
+            or not selection.get('revision') or not selection.get('delivery'))
+
+
 def new_state() -> dict:
     """Fresh per-chat switching state (stored in context data)."""
     return {
@@ -144,12 +272,12 @@ def record_match(state: dict, task_class: str, profile: str | None,
                  confidence: float) -> dict:
     """Record one Jev judgment into the state and return it.
 
-    Same task class extends the streak; any new class (first observation or
+    Same task class and specialist extend the streak; any new class (first observation or
     change) starts a fresh run at 1, so two consecutive judgments of a new
     class complete the approved policy before any switch.
     """
     prev = state.get('task_class')
-    if prev == task_class:
+    if prev == task_class and state.get('profile') == profile:
         state['streak'] = int(state.get('streak') or 0) + 1
     else:
         state['streak'] = 1
@@ -172,7 +300,7 @@ def should_switch(state: dict, task_class: str, profile: str | None,
     """
     if not profile:
         return False
-    if state.get('task_class') != task_class:
+    if state.get('task_class') != task_class or state.get('profile') != profile:
         return False
     need = max(1, int(_finite(consecutive, DEFAULT_CONSECUTIVE)))
     streak = int(state.get('streak') or 0) + 1
@@ -232,7 +360,7 @@ def evaluate_state(state: dict, task_class: str, profile: str | None,
                                    previous_profile=previous, suggested_profile=None,
                                    confidence=None, flags=flags, prerequisites=prereqs,
                                    next_state=dict(state or {}))
-    if not prereqs['delegation_auto']:
+    if not _independent(cfg) and not prereqs['delegation_auto']:
         return DynamicSwitchOutcome(outcome='no-op',
                                    reason_code='delegation_not_auto',
                                    previous_profile=previous, suggested_profile=None,
@@ -309,7 +437,7 @@ def evaluate_state(state: dict, task_class: str, profile: str | None,
     if profiles is not None:
         prereqs['profile_available'] = True
 
-    if state.get('task_class') != task_class:
+    if state.get('task_class') != task_class or state.get('profile') != target:
         return DynamicSwitchOutcome(outcome='retained',
                                    reason_code='consecutive_incomplete',
                                    previous_profile=previous,

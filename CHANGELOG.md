@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.0] - 2026-12-16
+
+### Added
+- Export unexpired, unrevoked preferences as a checksummed JSON inventory from Data & Storage. No import or clear-rules operation.
+- Opt-in saved routing preferences, independent profile switching and sampled shadow comparisons without additional inference.
+
+### Changed
+- Recheck mandatory restrictions before dispatch, share classification budgets and protect panel drafts against stale refreshes.
+
+### Fixed
+- The routing hook, five API handlers and all six report commands now use the same default telemetry database, even when Agent Zero uses a custom temporary directory. Explicit CLI paths still take precedence.
 
 ## [0.8.1] - 2026-12-03
 

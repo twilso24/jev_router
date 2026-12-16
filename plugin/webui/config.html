@@ -1,11 +1,39 @@
 <html>
-<head><title>Jev Router · Routing</title></head>
+<head><title>Jev Router · Routing</title><script type="module" src="/plugins/jev_router/webui/storage-store.js"></script></head>
 <body>
 <div x-data>
   <template x-if="config">
     <div>
       <div class="section-title">Jev Router</div>
       <div class="section-description">Per-call model routing judged by Jev. Configure your TypeSafe access and routing behavior below.</div>
+
+      <template x-if="$store.jevStorage && !context.projectName && !context.agentProfileKey">
+        <fieldset x-init="$store.jevStorage.run()" x-destroy="$store.jevStorage.cleanup()" :disabled="$store.jevStorage.busy">
+          <legend>Data &amp; Storage</legend>
+          <label><input type="checkbox" x-model="config.single_owner_preferences"> Remember routing preferences</label>
+          <p class="field-description">Single-owner installations only. Save to apply this checkbox. The buttons below act immediately.</p>
+          <button type="button" @click="$store.jevStorage.run()">Refresh storage status</button>
+          <p role="status" x-text="$store.jevStorage.busy ? 'Checking storage...' : !$store.jevStorage.view ? 'Status unavailable' : $store.jevStorage.view.state === 'absent' ? 'No preferences stored' : `${$store.jevStorage.view.records} stored records, ${$store.jevStorage.view.size_bytes} bytes`"></p>
+          <template x-if="$store.jevStorage.view?.version">
+            <div>
+              <button type="button" @click="$store.jevStorage.run('export')">Export rules (JSON)</button>
+              <template x-if="$store.jevStorage.view.retained">
+                <div>
+                  <strong>Previously saved preferences are inactive.</strong>
+                  <p>Restore to allow reuse. To leave them inactive, turn remembering off and save.</p>
+                  <button type="button" @click="$store.jevStorage.run('restore')">Restore preferences</button>
+                  <button type="button" @click="config.single_owner_preferences = false">Keep inactive</button>
+                </div>
+              </template>
+              <p x-text="$store.jevStorage.view.delete_on_uninstall ? 'Scheduled for deletion on uninstall' : 'Keep on uninstall (default)'"></p>
+              <button type="button" x-show="$store.jevStorage.view.delete_on_uninstall" @click="$store.jevStorage.run('keep')">Keep on uninstall</button>
+              <button type="button" x-show="!$store.jevStorage.view.delete_on_uninstall" @click="$store.jevStorage.run('schedule')">Delete on uninstall</button>
+              <p class="field-description">To delete now, turn remembering off, save and reopen settings. Deletion does not erase existing backups.</p>
+              <button type="button" :disabled="config.single_owner_preferences" @click="$store.jevStorage.run('delete')">Permanently delete saved preferences now</button>
+            </div>
+          </template>
+        </fieldset>
+      </template>
 
       <div class="field">
         <div class="field-label">
@@ -50,8 +78,12 @@
       </div>
 
       <div class="field">
-        <div class="field-label"><label class="field-title" for="jev-budget">Judgment budget (seconds)</label><div class="field-description">Max time routing may spend judging one message before falling back to the active preset.</div></div>
-        <div class="field-control"><input id="jev-budget" type="number" min="0.5" max="30" step="0.5" x-model.number="config.jev_timeout_s" /></div>
+        <div class="field-label"><label class="field-title" for="jev-budget">Total judgment budget (seconds)</label><div class="field-description">Includes routing retries. Unverified mandatory rules block dispatch.</div></div>
+        <div class="field-control"><input id="jev-budget" type="number" min="0.5" max="30" step="0.5" x-model.number="config.jev_total_budget_s" /></div>
+      </div>
+      <div class="field">
+        <div class="field-label"><label class="field-title" for="jev-attempt">Judgment attempt (seconds)</label><div class="field-description">Maximum per attempt, subject to the remaining budget and HTTP timeout.</div></div>
+        <div class="field-control"><input id="jev-attempt" type="number" min="0.5" max="30" step="0.5" x-model.number="config.jev_timeout_s" /></div>
       </div>
 
       <div class="field">
@@ -75,8 +107,11 @@
       </div>
 
       <div class="field">
-        <div class="field-label"><label class="field-title" for="jev-dyn-switch">Dynamic profile switching</label><div class="field-description">Let Jev switch the agent profile mid-chat as the task changes (every user message, from message 2). Requires delegation mode auto and new-chat pre-selection.</div></div>
-        <div class="field-control"><input id="jev-dyn-switch" type="checkbox" x-model="config.dynamic_switch_enabled" /></div>
+        <div class="field-label"><label class="field-title" for="jev-dyn-switch">Dynamic profile switching</label><div class="field-description">Let Jev switch the agent profile mid-chat as the task changes (every user message, from message 2). Independent of delegation mode after migration. Legacy settings still require auto mode until migrated.</div></div>
+        <div class="field-control"><input id="jev-dyn-switch" type="checkbox" x-model="config.dynamic_switch_enabled" /><div id="jev-dyn-effective" class="field-description" x-text="config.enabled &amp;&amp; config.dynamic_switch_enabled
+            &amp;&amp; (config.switch_policy_version === 1 || String(config.delegation_mode || '').toLowerCase() === 'auto')
+            &amp;&amp; (config.dynamic_switch_threshold == null || (String(config.dynamic_switch_threshold).trim() !== '' &amp;&amp; Number.isFinite(Number(config.dynamic_switch_threshold))))
+            ? 'Switching on' : 'Switching off'"></div></div>
       </div>
 
       <div class="field">
@@ -128,9 +163,29 @@
         </div>
 
         <div class="field">
-          <div class="field-label"><label class="field-title" for="jev-obs-shadow">Shadow mode</label><div class="field-description">Comparison metadata (shadow_target) is only recorded when an independent prediction is available. Currently no routing path produces a second prediction, so this control is unavailable and retained for compatibility.</div></div>
+          <div class="field-label"><label class="field-title" for="jev-obs-shadow">Allow shadow comparisons</label><div class="field-description">Requires separate global consent. Turning this off preserves history.</div></div>
           <div class="field-control"><input id="jev-obs-shadow" type="checkbox" x-model="config.obs_shadow_enabled" /></div>
         </div>
+        <template x-if="!context.projectName && !context.agentProfileKey">
+          <fieldset>
+            <legend>Shadow policy experiment</legend>
+            <label><input type="checkbox" x-model="config.shadow_collection"> Collect comparison metadata after saving</label>
+            <p class="field-description">Keep up to 10,000 comparisons across chats. No prompts, extra inference or changes to routing. Both switches must be on.</p>
+            <label>Sampling fraction (0 pauses, 1 samples all)
+              <input type="number" min="0" max="1" step="0.01" placeholder="0.10" x-model.number="config.shadow_fraction">
+            </label>
+            <label>Queue capacity (1-256)
+              <input type="number" min="1" max="256" step="1" placeholder="64" x-model.number="config.shadow_capacity">
+            </label>
+            <p class="field-description">Default: 10% sampling, 64 queued. Enter alternative preset IDs in priority order, separated by commas. Empty bands are skipped.</p>
+            <template x-for="band in ['light','medium','heavy']" :key="band">
+              <label style="display:block"><span x-text="band + ' order'"></span>
+                <input type="text" placeholder="id:alpha, id:beta" :value="(config.shadow_orders?.[band] || []).join(', ')"
+                  @change="config.shadow_orders = {...config.shadow_orders, [band]: $event.target.value.split(',').map(v => v.trim()).filter(Boolean)}">
+              </label>
+            </template>
+          </fieldset>
+        </template>
       </details>
 
       <div class="section-description">Advanced policy (provider include/exclude, schedules, band tuning) lives in the Jev Router panel and <code>routing-policy.yaml</code>.</div>

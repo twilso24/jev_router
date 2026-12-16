@@ -14,7 +14,14 @@ from helpers import dynamic_switch
 CFG_AUTO = {'enabled': True, 'chat_preselect': True, 'delegation_mode': 'auto',
             'dynamic_switch_enabled': True, 'dynamic_switch_threshold': 0.7,
             'dynamic_switch_consecutive': 2, 'dynamic_switch_cooldown_seconds': 30}
-PROFILES = ['default', 'developer', 'researcher', 'hacker', 'test-engineer']
+from types import SimpleNamespace as Row
+from helpers.profile_catalog import snapshot
+
+NAMES = ['default', 'developer', 'researcher', 'hacker', 'test-engineer']
+PROFILES = snapshot([Row(name=n, enabled=True, description=n) for n in NAMES],
+    scope=None, default='default',
+    capabilities={'developer':['coding'], 'researcher':['research'], 'hacker':['security'],
+                  'test-engineer':['testing']})
 
 
 def test_gate_off_when_dynamic_disabled():
@@ -413,3 +420,27 @@ def test_intervening_nonmatch_prevents_switch():
         state, 'coding', 'developer', 0.9, current_profile='agent0', cfg=CFG_AUTO)
     assert d2.outcome == 'retained', 'intervening nonmatch breaks streak, no switch'
     assert d2.reason_code == 'consecutive_incomplete'
+
+
+def test_independent_switch_upgrade_matrix():
+    for mode in ('advise', 'auto'):
+        for enabled in (False, True):
+            old = dict(CFG_AUTO, delegation_mode=mode, dynamic_switch_enabled=enabled)
+            migrated = dynamic_switch.migrate_switch_settings(old)
+            assert migrated['dynamic_switch_enabled'] is (enabled and mode == 'auto')
+            assert migrated['delegation_mode'] == mode and old['dynamic_switch_enabled'] is enabled
+            for choice in (True, False):
+                cfg = dict(migrated, dynamic_switch_enabled=choice)
+                assert dynamic_switch.migrate_switch_settings(cfg) == cfg
+                assert dynamic_switch.should_dynamic_switch(cfg) is choice
+                state = dynamic_switch.record_match(dynamic_switch.new_state(), 'coding', 'developer', .9)
+                result = dynamic_switch.evaluate_state(state, 'coding', 'developer', .9, cfg, current_profile='agent0', now=50)
+                assert (result.outcome == 'suggested') is choice
+                assert cfg['delegation_mode'] == mode
+    for partial in ({}, {'dynamic_switch_enabled': True}, {'delegation_mode': 'auto'}):
+        assert dynamic_switch.migrate_switch_settings(partial) == partial
+
+
+def test_profile_names_are_not_capabilities():
+    assert dynamic_switch.profile_for('coding', NAMES) is None
+    assert dynamic_switch.decide('coding', .9, NAMES, CFG_AUTO)[0] is None

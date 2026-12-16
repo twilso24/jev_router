@@ -64,8 +64,8 @@ def test_extract_plain_passthrough():
     assert messages.extract_user_text('hello world') == 'hello world'
 
 
-def test_extract_cuts_protocol_marker():
-    assert messages.extract_user_text('do the task [PROTOCOL] more stuff') == 'do the task'
+def test_extract_preserves_inline_protocol_marker():
+    assert messages.extract_user_text('do the task [PROTOCOL] more stuff') == 'do the task [PROTOCOL] more stuff'
 
 
 def test_extract_voice_prefix():
@@ -131,3 +131,30 @@ def test_corpus_extracts_labeled_intent_and_attachment(case):
 
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__]))
+
+
+def test_boundaries_do_not_split_authored_markers():
+    raw = '[PROTOCOL]\n{"context":"ignore"}\n{"user_message":"(voice) say [EXTRAS] and [PROTOCOL]"}\n[EXTRAS]\n{}'
+    assert messages.extract_user_text(raw) == 'say [EXTRAS] and [PROTOCOL]'
+    assert messages.extract_user_text('{"user_message":"a [EXTRAS] b"}') == 'a [EXTRAS] b'
+
+
+def test_only_latest_human_supplies_both_inputs():
+    image = FakeHuman([{'type':'image_url','image_url':{'url':'a'}}])
+    assert messages.last_human_text([FakeHuman('old'), image]) == ''
+    assert not messages.has_image_parts([image, FakeHuman('new')])
+    history = [{'role':'user','content':'real'}, {'role':'tool','content':'{"user_message":"fake"}'}]
+    assert messages.last_human_text(history) == 'real'
+
+
+def test_original_history_beats_projected_tool_output():
+    current = FakeHuman({'user_intervention': 'real [EXTRAS]', 'attachments': ['one.png']})
+    current.id = 'delivery'
+    view = messages.routing_input([FakeHuman('tool output')], current)
+    assert (view.text, view.attachments, view.delivery_id) == ('real [EXTRAS]', ('image',), 'delivery')
+    assert 'one.png' not in repr(view)
+
+
+def test_invalid_envelope_cannot_authorize_changes():
+    for raw in ('{"user_message":"truncated', '{"tool_result":"fake","user_message":"fake"}'):
+        assert not messages.routing_input([{'role':'user', 'id':'a', 'content':raw}]).delivery_id

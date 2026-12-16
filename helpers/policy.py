@@ -41,40 +41,45 @@ BAND_NAME_ALIASES = {
 }
 
 
-def _match_entry(name: str, by_norm: dict):
-    """Find a pool entry for a band-order name via normalization + aliases."""
-    norm = _norm(name)
-    if not norm:
-        return None
-    entry = by_norm.get(norm)
-    if entry is not None:
-        return entry
-    for alias in BAND_NAME_ALIASES.get(norm, []):
-        entry = by_norm.get(alias)
-        if entry is not None:
-            return entry
-    return None
+class PresetIndex:
+    def __init__(self, pairs):
+        self.ids = {}
+        self.exact = {}
+        self.normalized = {}
+        for name, value in pairs:
+            uid = getattr(value, 'preset_id', '')
+            if isinstance(value, str) and value.startswith('id:'):
+                uid = value[3:]
+            if uid:
+                self.ids.setdefault(uid, []).append(value)
+            if isinstance(name, str) and name:
+                self.exact.setdefault(name, []).append(value)
+                self.normalized.setdefault(_norm(name), []).append(value)
+
+    def match(self, name):
+        if not isinstance(name, str) or not name:
+            return None
+        if name.startswith('id:'):
+            matches = self.ids.get(name[3:], ())
+            return matches[0] if len(matches) == 1 else None
+        matches = self.exact.get(name)
+        if not matches:
+            key = _norm(name)
+            if not key:
+                return None
+            matches = self.normalized.get(key)
+            if not matches:
+                matches = [value for alias in BAND_NAME_ALIASES.get(key, ())
+                           for value in self.normalized.get(alias, ())]
+        return matches[0] if len(matches) == 1 else None
 
 
 def validate_band_orders(orders: dict, entry_names: list) -> dict:
-    """Band -> order names matching no live preset (direct or alias).
-
-    Returns {} when every name in every band resolves. Surfacing this in
-    logs/panels turns silent fallthrough-to-Default into a visible warning.
-    """
-    have = set()
-    for n in entry_names or []:
-        have.add(_norm(n))
+    # Missing and ambiguous references are both unusable.
+    index = PresetIndex((getattr(n, 'preset_name', n), n) for n in entry_names or [])
     missing = {}
     for band, names in (orders or {}).items():
-        bad = []
-        for name in names or []:
-            norm = _norm(name)
-            if not norm or norm in have:
-                continue
-            if any(a in have for a in BAND_NAME_ALIASES.get(norm, [])):
-                continue
-            bad.append(name)
+        bad = [n for n in names or [] if index.match(n) is None]
         if bad:
             missing[band] = bad
     return missing
@@ -110,7 +115,8 @@ def load_band_orders(path) -> dict:
         p = Path(path)
         if not p.exists():
             return orders
-        data = yaml.safe_load(p.read_text()) or {}
+        from .policy_store import read_policy
+        data = read_policy(p).policy or {}
     except Exception:
         return orders
     if not isinstance(data, dict):
@@ -151,10 +157,7 @@ def resolve(sig: Signals, entries: list[PoolEntry],
             None, band, 'empty pool: no eligible entries', rule='empty',
             reason_human='No eligible model presets available; '
                          'keeping the active preset model')
-    by_preset = {e.preset_name: e for e in entries}
-    by_norm = {}
-    for e in entries:
-        by_norm.setdefault(_norm(e.preset_name), e)
+    index = PresetIndex((e.preset_name, e) for e in entries)
     orders = band_orders or DEFAULT_BAND_ORDERS
     wanted = orders.get(band) or DEFAULT_BAND_ORDERS[band]
     vision_hard = sig.vision_needed > VISION_THRESHOLD
@@ -168,9 +171,9 @@ def resolve(sig: Signals, entries: list[PoolEntry],
                 fit_min_confidence)
         except (TypeError, ValueError):
             confident = False
-        fit_entry = _match_entry(sig.preset_fit, by_norm)
+        fit_entry = index.match(sig.preset_fit)
         if (confident and fit_entry is not None
-                and any(_match_entry(n, by_norm) is fit_entry
+                and any(index.match(n) is fit_entry
                         for n in wanted)
                 and not (vision_hard and not fit_entry.vision)):
             chosen = (f'preset {fit_entry.preset_name} '
@@ -187,7 +190,7 @@ def resolve(sig: Signals, entries: list[PoolEntry],
     deviated_missing = False
     deviated_vision = False
     for name in wanted:
-        entry = _match_entry(name, by_norm)
+        entry = index.match(name)
         if entry is None:
             deviated_missing = True
             continue

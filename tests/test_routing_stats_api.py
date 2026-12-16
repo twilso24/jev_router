@@ -44,6 +44,7 @@ def _boom(db, limit=20):
 webui_stub = types.SimpleNamespace(stats_from_db=_boom)
 sys.modules['usr.plugins.jev_router.helpers.webui_data'] = webui_stub
 pkg.webui_data = webui_stub
+pkg.telemetry = types.SimpleNamespace(default_db_path=lambda: Path('unused.db'))
 
 spec = importlib.util.spec_from_file_location(
     'jev_routing_stats_test', PLUGIN_ROOT / 'api' / 'routing_stats.py')

@@ -249,23 +249,22 @@ def test_invalid_model_rejects_without_mutating_last_accepted_state():
 # --- T9: minimal request and strict answer path (integration) ---
 
 
-def test_minimal_request_omits_available_models_by_default():
-    """Integration: minimal request omits available_models when quality floor not met."""
+def test_minimal_request_omits_available_models_for_empty_pool():
+    """An empty catalog has no metadata and cannot offer a fit."""
     from helpers import signals
-    from helpers.pool import PoolEntry
-    
-    entries = [PoolEntry('Only', 'chat', 'p', 'm')]
+
+    entries = []
     state = signals.build_state('test message', [], pool_entries=entries)
     questions = signals.build_questions(pool_entries=entries)
     
-    # Available models should be omitted by default
+    assert 'preset_fit' not in questions
     assert 'available_models' not in state
     assert 'available_models' not in str(questions)
     assert state['message'] == 'test message'
     assert state['attachments'] == []
 
 
-def test_minimal_request_includes_available_models_when_quality_floor_met():
+def test_minimal_request_includes_available_models_for_described_pair():
     """Integration: available_models included when 2+ presets with descriptions."""
     from helpers import signals
     from helpers.pool import PoolEntry
@@ -471,3 +470,132 @@ if __name__ == '__main__':
     import pytest
 
     sys.exit(pytest.main([__file__]))
+
+
+def test_sdk_receives_unique_eligible_metadata_independent_of_comparison():
+    import json
+    from helpers import signals
+    from helpers.pool import PoolEntry
+
+    first = PoolEntry('A', 'chat', 'p', 'm', ctx_length=512, description='  handles diagrams  ')
+    second = PoolEntry('B', 'chat', 'q', 'n', vision=True, description='   ')
+    third = PoolEntry('C', 'chat', 'r', 'o')
+    for entries, enabled, names in [([], True, []), ([first], True, ['A']),
+                                    ([third], True, ['C']), ([first, first], True, ['A']),
+                                    ([first, second], False, ['A', 'B']),
+                                    ([first, second, third], True, ['A', 'B', 'C'])]:
+        client = MagicMock(system_one=AsyncMock(side_effect=TimeoutError()))
+        asyncio.run(signals.judge('analyze diagrams', [], jev.query, client, 'jev-latest',
+                                  pool_entries=entries, fit_enabled=enabled))
+        client.system_one.assert_awaited_once()
+        payload = client.system_one.await_args.kwargs
+        rows = payload['state'].get('available_models', [])
+        assert [row['preset'] for row in rows] == names
+        if 'A' in names:
+            assert rows[0] == dict(preset='A', provider='p', model='m', vision=False,
+                                   ctx_length=512, description='handles diagrams')
+            assert json.dumps(payload).count('handles diagrams') == 1
+        assert all('description' not in row for row in rows if row['preset'] != 'A')
+        if enabled and len(names) > 1:
+            assert list(payload['questions']['preset_fit']['criteria']) == names
+        else:
+            assert 'preset_fit' not in payload['questions']
+
+
+def test_sdk_optional_answers_do_not_invalidate_core_routing_batch():
+    from helpers import signals
+    from helpers.pool import PoolEntry
+
+    answers = {
+        'task_class': {'type': 'choice', 'choice': 'coding', 'confidence': 0.9},
+        'complexity': {'score': 1.2}, 'vision_needed': {'noul': 0.1},
+        'delegate_worthy': {'noul': 0.5},
+    }
+    entries = [PoolEntry(name, 'chat', 'p', 'm') for name in ('A', 'B')]
+    for enabled in (True, False):
+        received = dict(answers)
+        if not enabled:
+            received['preset_fit'] = {'type': 'choice', 'choice': 'A', 'confidence': 1}
+        client = MagicMock(system_one=AsyncMock(return_value=_Response(received)))
+        sig = asyncio.run(signals.judge('review', [], jev.query, client, 'jev-latest',
+                                        pool_entries=entries, fit_enabled=enabled))
+        assert sig is not None and sig.task_class == 'coding'
+        assert sig.preset_fit is None and sig.preset_fit_confidence == 0.0
+
+
+def test_client_loop_identity(monkeypatch):
+    monkeypatch.setattr(jev, '_CLIENT_CACHE', {})
+    async def acquire():
+        client = jev.get_client('loop-test', '', 5)
+        assert jev.get_client('loop-test', '', 5) is client
+        return client
+    with asyncio.Runner() as a, asyncio.Runner() as b:
+        left, right = a.run(acquire()), b.run(acquire())
+        try:
+            assert left is not right
+        finally:
+            a.run(left.aclose())
+            b.run(right.aclose())
+
+
+def test_sdk_single_http_attempt(monkeypatch):
+    import httpx2
+    import typesafe_sdk
+    calls = []
+    def fail(request):
+        calls.append(request.method)
+        return httpx2.Response(503, json={'error': 'offline'})
+    monkeypatch.setattr(jev, '_CLIENT_CACHE', {})
+    monkeypatch.setattr(typesafe_sdk, 'AsyncTypeSafeClient', lambda **kw:
+        AsyncTypeSafeClient(transport=httpx2.MockTransport(fail), **kw))
+    async def exercise():
+        client = jev.get_client('transport-test', '', 5)
+        try:
+            assert await jev.query(client, 'hello', _valid_questions(), 'jev-latest') is None
+        finally:
+            await client.aclose()
+    asyncio.run(exercise())
+    assert calls == ['POST']
+
+
+def test_retire_during_query(monkeypatch):
+    import typesafe_sdk
+    import pytest
+    monkeypatch.setattr(jev, '_CLIENT_CACHE', {})
+    monkeypatch.setattr(jev, '_CLIENT_CACHE_MAX', 1)
+    closed = []
+    started = asyncio.Event()
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.owner = asyncio.get_running_loop()
+
+        async def system_one(self, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        async def aclose(self):
+            assert self.owner is asyncio.get_running_loop()
+            closed.append(self)
+
+    monkeypatch.setattr(typesafe_sdk, 'AsyncTypeSafeClient', Client)
+
+    async def exercise():
+        first = jev.get_client('a', '', 5)
+        task = asyncio.create_task(jev.query(first, 'hello', _valid_questions(), 'jev-latest'))
+        await asyncio.wait_for(started.wait(), 1)
+        second = jev.get_client('b', '', 5)
+        await asyncio.sleep(0.01)
+        assert not closed
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.01)
+        assert closed == [first]
+        await asyncio.to_thread(jev.close_clients)
+        jev.close_clients()
+        await asyncio.sleep(0.01)
+        assert closed == [first, second]
+        assert not jev._CLIENT_CACHE
+
+    asyncio.run(exercise())

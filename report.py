@@ -6,7 +6,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
-DEFAULT_DB = Path('/a0/tmp/jev_router_telemetry.db')
+if __package__:
+    from .helpers import policy, telemetry, tuning
+else:
+    from helpers import policy, telemetry, tuning
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == 'shadow':
         return _main_shadow(args[1:])
     limit = int(args[0]) if args else 20
-    db = Path(args[1]) if len(args) > 1 else DEFAULT_DB
+    db = Path(args[1]) if len(args) > 1 else telemetry.default_db_path()
     if not db.exists():
         print(f'no telemetry db at {db}')
         return 1
@@ -63,26 +66,22 @@ def evidence_summary(config_path, policy_path, telemetry_path) -> dict:
         pins = {}
         orders = {}
         try:
-            from helpers import tuning as tuning_mod
-            from helpers.policy import load_band_orders
-            auto_tune = bool(tuning_mod.read_auto_tune(policy_path))
-            pins = tuning_mod.read_pinned_bands(policy_path)
+            auto_tune = bool(tuning.read_auto_tune(policy_path))
+            pins = tuning.read_pinned_bands(policy_path)
             if Path(policy_path).exists():
-                orders = load_band_orders(policy_path) or {}
+                orders = policy.load_band_orders(policy_path) or {}
         except Exception:
             auto_tune, pins, orders = False, {}, {}
         stats = {}
         band_stats = {}
         try:
-            from helpers.telemetry import (preset_call_stats,
-                                           band_preset_call_stats)
             tp = Path(telemetry_path)
             if tp.exists():
                 conn = sqlite3.connect(tp)
                 conn.row_factory = sqlite3.Row
                 try:
-                    stats = preset_call_stats(conn)
-                    band_stats = band_preset_call_stats(conn)
+                    stats = telemetry.preset_call_stats(conn)
+                    band_stats = telemetry.band_preset_call_stats(conn)
                 finally:
                     conn.close()
         except Exception:
@@ -99,7 +98,7 @@ def _main_dial(args) -> int:
     here = Path(__file__).resolve().parent
     cfg = Path(args[0]) if len(args) > 0 else here / 'config.json'
     pol = Path(args[1]) if len(args) > 1 else here / 'routing-policy.yaml'
-    db = Path(args[2]) if len(args) > 2 else DEFAULT_DB
+    db = Path(args[2]) if len(args) > 2 else telemetry.default_db_path()
     s = evidence_summary(cfg, pol, db)
     pins = [b for b, v in s['pins'].items() if v] or 'none'
     print(f"auto_tune={'on' if s['auto_tune'] else 'off'} "
@@ -127,15 +126,14 @@ def _main_dial(args) -> int:
 
 def _main_percentile(args) -> int:
     here = Path(__file__).resolve().parent
-    db = Path(args[0]) if len(args) > 0 else DEFAULT_DB
+    db = Path(args[0]) if len(args) > 0 else telemetry.default_db_path()
     if not db.exists():
         print(f'no telemetry db at {db}')
         return 1
     conn = sqlite3.connect(db)
     conn.row_factory = sqlite3.Row
     try:
-        from helpers.telemetry import preset_duration_stats
-        stats = preset_duration_stats(conn)
+        stats = telemetry.preset_duration_stats(conn)
     finally:
         conn.close()
     if not stats:
@@ -150,14 +148,13 @@ def _main_percentile(args) -> int:
 
 def _main_fallback(args) -> int:
     here = Path(__file__).resolve().parent
-    db = Path(args[0]) if len(args) > 0 else DEFAULT_DB
+    db = Path(args[0]) if len(args) > 0 else telemetry.default_db_path()
     if not db.exists():
         print(f'no telemetry db at {db}')
         return 1
-    from helpers.telemetry import init_db, preset_call_stats
-    conn = init_db(db)
+    conn = telemetry.init_db(db)
     try:
-        stats = preset_call_stats(conn)
+        stats = telemetry.preset_call_stats(conn)
         # Also show fallback info from recent calls
         cur = conn.execute(
             'SELECT provider, preset, ok, error, fallback_from_preset '
@@ -187,7 +184,7 @@ def _main_fallback(args) -> int:
 
 def _main_session(args) -> int:
     here = Path(__file__).resolve().parent
-    db = Path(args[0]) if len(args) > 0 else DEFAULT_DB
+    db = Path(args[0]) if len(args) > 0 else telemetry.default_db_path()
     session_id = args[1] if len(args) > 1 else None
     if not db.exists():
         print(f'no telemetry db at {db}')
@@ -195,9 +192,8 @@ def _main_session(args) -> int:
     conn = sqlite3.connect(db)
     conn.row_factory = sqlite3.Row
     try:
-        from helpers.telemetry import session_decision_stats
         if session_id:
-            stats = session_decision_stats(conn, session_id)
+            stats = telemetry.session_decision_stats(conn, session_id)
             print(f'Session {session_id} stats ({db}):')
             print(f"  Decisions: {stats['decisions']}")
             print(f"  Model switches: {stats['model_switches']}")
@@ -228,7 +224,7 @@ def _main_session(args) -> int:
 
 def _main_shadow(args) -> int:
     here = Path(__file__).resolve().parent
-    db = Path(args[0]) if len(args) > 0 else DEFAULT_DB
+    db = Path(args[0]) if len(args) > 0 else telemetry.default_db_path()
     if not db.exists():
         print(f'no telemetry db at {db}')
         return 1

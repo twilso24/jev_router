@@ -3,6 +3,7 @@ from pathlib import Path
 
 import yaml
 
+from . import policy_store
 from . import telemetry as tel_mod
 from . import circuit_breaker as breaker_mod
 
@@ -65,32 +66,17 @@ def breaker_snapshot() -> list:
 
 
 def read_policy(path: Path) -> dict:
-    defaults = {'provider_rules': {'include': [], 'exclude': []}}
-    try:
-        if not path.exists():
-            return defaults
-        with open(path) as f:
-            data = yaml.safe_load(f)
-        return data if isinstance(data, dict) else defaults
-    except Exception:
-        return defaults
+    return policy_store.read_policy(path).policy
 
 
 def write_provider_rules(path: Path, exclude: list | None = None) -> bool:
-    try:
-        data = read_policy(path)
-        if exclude is not None:
-            dedup: list = []
-            for x in exclude:
-                sx = str(x).strip()
-                if sx and sx not in dedup:
-                    dedup.append(sx)
-            data['provider_rules']['exclude'] = dedup
-        from .tuning import _POLICY_LOCK, _atomic_yaml_write
-        with _POLICY_LOCK:
-            return _atomic_yaml_write(Path(path), data)
-    except Exception:
-        return False
+    # Legacy panel helpers tolerated empty entries alongside real providers.
+    # Never let a list of blanks masquerade as an explicit clear.
+    if (isinstance(exclude, list)
+            and all(isinstance(x, str) for x in exclude) and any(x.strip() for x in exclude)):
+        exclude = [x for x in exclude if x.strip()]
+    return policy_store.try_edit(path, 'write', exclude=exclude)
+
 
 def tuning_report(db_path: Path, policy_path: Path,
                   pool_presets: list, limit: int = 200,
@@ -100,7 +86,15 @@ def tuning_report(db_path: Path, policy_path: Path,
     from .policy import DEFAULT_BAND_ORDERS
     from . import tuning as tuning_mod
 
-    policy_data = read_policy(policy_path)
+    try:
+        snapshot = policy_store.read_policy(policy_path)
+    except policy_store.PolicyError as exc:
+        if not isinstance(exc.__cause__, FileNotFoundError):
+            raise
+        # The standalone panel can still display metrics before setup.
+        snapshot = None
+    policy_data = snapshot.policy if snapshot else {}
+    pins = policy_data.get('pinned_bands', {})
     raw_orders = policy_data.get('band_orders')
     current = {b: list(names) for b, names in DEFAULT_BAND_ORDERS.items()}
     if isinstance(raw_orders, dict):
@@ -109,18 +103,21 @@ def tuning_report(db_path: Path, policy_path: Path,
             if isinstance(val, list) and val:
                 current[band] = [str(x) for x in val]
 
-    stats = {}
-    prov_stats = {}
-    band_stats = {}
+    from contextlib import closing
+    stats, prov_stats, band_stats = {}, {}, {}
+    recent_usage = []
     try:
         if db_path.exists():
-            conn = tel_mod.init_db(db_path)
-            stats = tel_mod.preset_call_stats(conn, limit=limit)
-            prov_stats = tel_mod.provider_call_stats(conn, limit=limit)
-            band_stats = tel_mod.band_preset_call_stats(conn, limit=limit)
-            conn.close()
+            with closing(tel_mod.init_db(db_path)) as conn:
+                stats = tel_mod.preset_call_stats(conn, limit=limit)
+                prov_stats = tel_mod.provider_call_stats(conn, limit=limit)
+                band_stats = tel_mod.band_preset_call_stats(conn, limit=limit)
+                recent_usage = [dict(row) for row in conn.execute(
+                    "SELECT ts, provider, preset, ok, NULLIF(TRIM(band), '') AS band, "
+                    "fallback_from_preset, input_tokens, output_tokens, cost_usd "
+                    "FROM calls ORDER BY id DESC LIMIT ?", (max(0, min(int(limit), 200)),))]
     except Exception:
-        stats, prov_stats, band_stats = {}, {}, {}
+        pass  # Preserve any statistics already read.
 
     # band-only ranking: bands without own evidence keep the user's file
     # order - never re-ranked from global stats (Default-everywhere fix).
@@ -131,10 +128,10 @@ def tuning_report(db_path: Path, policy_path: Path,
     # pinned bands freeze in suggested too - the panel displays and Applies
     # `suggested`, so unpinned suggestions would overwrite pinned content.
     # Mirrors effective_band_orders (router contract). Pins > suggestion.
-    for band, pin in tuning_mod.read_pinned_bands(policy_path).items():
+    for band, pin in pins.items():
         if pin and band in suggested and current.get(band):
             suggested[band] = list(current[band])
-    auto_tune = tuning_mod.read_auto_tune(policy_path)
+    auto_tune = policy_data.get('auto_tune', snapshot is not None)
 
     excludes = [str(x) for x in (
         ((policy_data.get('provider_rules') or {}).get('exclude')) or [])]
@@ -167,10 +164,12 @@ def tuning_report(db_path: Path, policy_path: Path,
     wire_state = auto_wire_mod.read_wire_state(
         Path(policy_path).parent / 'wire-state.json')
 
-    return {'current': current, 'suggested': suggested, 'stats': stats,
+    return {'revision': snapshot.revision if snapshot else None,
+            'recent_usage': recent_usage,
+            'current': current, 'suggested': suggested, 'stats': stats,
             'auto_tune': auto_tune, 'excludes': excludes,
             'provider_states': provider_states,
-            'pinned_bands': tuning_mod.read_pinned_bands(policy_path),
+            'pinned_bands': pins,
             'unwired': unwired, 'wire_state': wire_state}
 
 def pool_preset_names(presets_path: Path) -> list:
@@ -181,9 +180,10 @@ def pool_preset_names(presets_path: Path) -> list:
                    if e.role == 'chat']
         seen, out = set(), []
         for e in entries:
-            if e.preset_name not in seen:
-                seen.add(e.preset_name)
-                out.append(e.preset_name)
+            ref = 'id:' + e.preset_id if e.preset_id else e.preset_name
+            if ref not in seen:
+                seen.add(ref)
+                out.append(ref)
         return out
     except Exception:
         return []

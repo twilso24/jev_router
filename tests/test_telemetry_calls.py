@@ -359,3 +359,92 @@ def test_band_preset_call_stats_limit_is_newest_first(tmp_path):
     assert 'Old' not in stats['light']
     assert stats['light']['New'] == {'ok': 0, 'fail': 1}
     conn.close()
+
+
+def test_report_usage_distinguishes_missing_and_zero(tmp_path):
+    db = tmp_path / 'usage.db'
+    conn = telemetry.init_db(db)
+    telemetry.record_call(conn, 'p', 'Actual', True, 1, None, 11, 7, 0.0,
+                          fallback_from_preset='Original', band='heavy')
+    telemetry.record_call(conn, 'p', 'Actual', True, 1, None)
+    conn.execute("UPDATE calls SET band='' WHERE id=2")
+    conn.commit()
+    conn.close()
+    report = webui_data.tuning_report(db, tmp_path / 'missing.yaml', ['Actual'])
+    latest, measured = report['recent_usage']
+    assert latest['band'] is None
+    assert [latest[k] for k in ('input_tokens', 'output_tokens', 'cost_usd')] == [None]*3
+    assert [measured[k] for k in ('input_tokens', 'output_tokens', 'cost_usd')] == [11, 7, 0.0]
+    assert measured['fallback_from_preset'] == 'Original' and measured['band'] == 'heavy'
+    assert 'error' not in measured
+
+
+def test_f3_open_counts_and_replacement(tmp_path, monkeypatch):
+    from contextlib import closing
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    db = tmp_path / 'log.db'
+    sql = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(sql.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', traced)
+    barrier = Barrier(6)
+
+    def open_once(i):
+        barrier.wait(timeout=10)
+        with closing(telemetry.init_db(db)) as conn:
+            telemetry.record_call(conn, 'test', str(i), True, 1, None)
+
+    with ThreadPoolExecutor(6) as workers:
+        list(workers.map(open_once, range(6)))
+    assert sum('TABLE_INFO' in q.upper() for q in sql) == 2
+    sql.clear()
+    with closing(telemetry.init_db(db)) as conn:
+        assert conn.execute('SELECT count(*) FROM calls').fetchone()[0] == 6
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 1
+        telemetry.record_call(conn, 'test', 'warm', True, 1, None)
+    assert not any(q.upper().startswith(('PRAGMA TABLE_INFO', 'CREATE', 'ALTER')) for q in sql)
+    other = tmp_path / 'legacy.db'
+    with closing(connect(other)) as conn:
+        conn.executescript('CREATE TABLE calls(id INTEGER PRIMARY KEY, ts REAL, provider TEXT, '
+                           'preset TEXT, ok INTEGER, duration REAL, error TEXT); '
+                           "INSERT INTO calls VALUES(1,0,'test','old',1,0,NULL);")
+    other.replace(db)
+    sql.clear()
+    with closing(telemetry.init_db(db)) as conn:
+        telemetry.record_call(conn, 'test', 'new', True, 1, None, input_tokens=7)
+        assert [tuple(r) for r in conn.execute('SELECT preset,input_tokens FROM calls ORDER BY id')] == [('old', None), ('new', 7)]
+    assert sum('TABLE_INFO' in q.upper() for q in sql) == 2
+
+
+def test_f3_rollback_and_future_version(tmp_path, monkeypatch):
+    from contextlib import closing
+    import pytest
+    db = tmp_path / 'log.db'
+    connect = sqlite3.connect
+
+    def interrupted(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_authorizer(lambda op, name, value, *_: sqlite3.SQLITE_DENY
+                            if op == sqlite3.SQLITE_PRAGMA and name == 'user_version' and value
+                            else sqlite3.SQLITE_OK)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', interrupted)
+        with pytest.raises(sqlite3.DatabaseError):
+            telemetry.init_db(db)
+    with closing(connect(db)) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 0
+        assert not conn.execute('SELECT name FROM sqlite_master').fetchall()
+        conn.execute('PRAGMA user_version=99')
+    with pytest.raises(sqlite3.DatabaseError):
+        telemetry.init_db(db)
+    with closing(connect(db)) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 99
+        assert not conn.execute('SELECT name FROM sqlite_master').fetchall()

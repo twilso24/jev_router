@@ -120,3 +120,33 @@ if __name__ == '__main__':
             print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
     print(f'--- {len(tests) - failed}/{len(tests)} passed')
     sys.exit(1 if failed else 0)
+
+
+def test_friday_window_uses_start_day():
+    rule = schedules.Schedule('night', '22:00-06:00', ['fri'], 'UTC')
+    for stamp, active in [('04T02', False), ('04T22', True), ('05T02', True), ('05T06', False)]:
+        now = datetime.fromisoformat('2026-12-' + stamp + ':00Z')
+        assert (schedules.active_schedule([rule], now) is rule) == active
+
+
+def test_named_zone_tracks_dst():
+    rule = schedules.Schedule('work', '09:00-10:00', timezone='America/New_York')
+    for stamp in ('2026-03-06T14:00Z', '2026-03-09T13:00Z'):
+        assert schedules.active_schedule([rule], datetime.fromisoformat(stamp)) is rule
+
+
+def test_recurring_boundaries():
+    from datetime import UTC, datetime
+    import pytest
+    from usr.plugins.jev_router.helpers import temporal
+    period = dict(days=['fri'], window='22:00-06:00', timezone='America/New_York')
+    def at(day, hour):
+        return datetime(2026, 3, day, hour, tzinfo=UTC)
+    assert temporal.weekly_transition(at(7, 2), period) == (False, at(7, 3))
+    assert temporal.weekly_transition(at(7, 3), period) == (True, at(7, 11))
+    assert temporal.weekly_transition(at(7, 11), period) == (False, at(14, 2))
+    assert temporal.weekly_transition(at(14, 2), period) == (True, at(14, 10))
+    for invalid in [dict(days=['bad']), dict(window='00:00-00:00'),
+                    dict(days=['sun'], window='02:30-04:00'), dict(timezone='instance')]:
+        with pytest.raises(ValueError):
+            temporal.weekly_transition(at(8, 6), period | invalid)

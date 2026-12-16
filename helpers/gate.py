@@ -1,16 +1,8 @@
 # jev_router gate: decide delegation vs advisory from signals.
+import re
 from dataclasses import dataclass
 
 from .signals import Signals
-
-# Only task classes that have a real subordinate profile.
-CLASS_TO_PROFILE = {
-    'coding': 'developer',
-    'research': 'researcher',
-    'security': 'hacker',
-    'testing': 'test-engineer',
-    'context_overflow': 'tiny-local',  # for local model context window pressure
-}
 
 DEFAULT_THRESHOLD = 0.6
 DEFAULT_MODE = 'advise'
@@ -64,7 +56,7 @@ def routing_allowed_agent(agent, cfg: dict | None) -> bool:
     return routing_allowed(cfg, chat_state)
 
 
-def evaluate(sig: Signals | None, cfg: dict) -> GateResult:
+def evaluate(sig: Signals | None, cfg: dict, *, catalog=None) -> GateResult:
     try:
         threshold = float(
             cfg.get('delegation_threshold', DEFAULT_THRESHOLD)
@@ -74,8 +66,10 @@ def evaluate(sig: Signals | None, cfg: dict) -> GateResult:
     mode = str(cfg.get('delegation_mode', DEFAULT_MODE) or DEFAULT_MODE).lower()
     if sig is None:
         return GateResult(False, None, 'no signals; no delegation advice')
-    profile = CLASS_TO_PROFILE.get(sig.task_class)
-    if profile is None:
+    # Legacy standalone callers have no registry. The framework adapter
+    # always supplies a catalog, including an empty one on registry errors.
+    profile = catalog.match(sig.task_class) if catalog is not None else None
+    if not profile or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', profile):
         return GateResult(
             False, None,
             f'task_class={sig.task_class} has no matching subordinate profile')

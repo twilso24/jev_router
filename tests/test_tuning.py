@@ -330,7 +330,7 @@ def test_suggest_band_orders_uses_per_band_stats(tmp_path):
     """Light band ranks P1 healthy-first; heavy band ranks P2 healthy-first."""
     from helpers import tuning, telemetry
     import yaml
-    
+
     # Build per-band stats: Fast healthy in light, Power healthy in heavy
     conn = telemetry.init_db(tmp_path / 't.db')
     for _ in range(12):
@@ -342,16 +342,16 @@ def test_suggest_band_orders_uses_per_band_stats(tmp_path):
     for _ in range(3):
         telemetry.record_call(conn, 'p', 'Fast', False, 0.1, 'e', band='heavy')
     conn.close()
-    
+
     band_stats = telemetry.band_preset_call_stats(telemetry.init_db(tmp_path / 't.db'), limit=100)
-    
+
     current = {'light': ['Fast', 'Default', 'Power'],
                'heavy': ['Power', 'Default', 'Fast']}
     pool = ['Fast', 'Default', 'Power']
     preset_stats = {'Fast': {'ok': 0, 'fail': 0}, 'Power': {'ok': 0, 'fail': 0}, 'Default': {'ok': 0, 'fail': 0}}
-    
+
     suggested = tuning.suggest_band_orders(current, pool, preset_stats, band_preset_stats=band_stats)
-    
+
     # Light band: Fast has 10+ ok in light → qualified healthy → ranks #1
     assert suggested['light'][0] == 'Fast', f'light={suggested["light"]}'
     # Heavy band: Power has 10+ ok in heavy → qualified healthy → ranks #1
@@ -363,7 +363,7 @@ def test_suggest_band_orders_uses_per_band_stats(tmp_path):
 def test_band_evidence_floor_per_band(tmp_path):
     """P qualifies in light (10+ calls) but unqualified in heavy (3 calls) → ranks only in light."""
     from helpers import tuning, telemetry
-    
+
     conn = telemetry.init_db(tmp_path / 't.db')
     for _ in range(10):
         telemetry.record_call(conn, 'p', 'P1', True, 0.1, None, band='light')
@@ -372,15 +372,15 @@ def test_band_evidence_floor_per_band(tmp_path):
     for _ in range(12):
         telemetry.record_call(conn, 'p', 'P2', True, 0.1, None, band='heavy')
     conn.close()
-    
+
     band_stats = telemetry.band_preset_call_stats(telemetry.init_db(tmp_path / 't.db'), limit=100)
-    
+
     current = {'light': ['P1', 'P2'], 'heavy': ['P2', 'P1']}
     pool = ['P1', 'P2']
     preset_stats = {'P1': {'ok': 0, 'fail': 0}, 'P2': {'ok': 0, 'fail': 0}}
-    
+
     suggested = tuning.suggest_band_orders(current, pool, preset_stats, band_preset_stats=band_stats)
-    
+
     # P1 qualified in light (10 ok) → ranked first in light
     assert suggested['light'][0] == 'P1', f'light={suggested["light"]}'
     # P1 NOT qualified in heavy (only 3 calls) → stays in file order after qualified group
@@ -436,20 +436,20 @@ def test_global_mode_when_band_stats_not_passed():
 def test_unqualified_keeps_file_order_after_qualified(tmp_path):
     """Unqualified presets keep relative file order after qualified group."""
     from helpers import tuning, telemetry
-    
+
     conn = telemetry.init_db(tmp_path / 't.db')
     for _ in range(12):
         telemetry.record_call(conn, 'p', 'Qualified', True, 0.1, None, band='light')
     conn.close()
-    
+
     band_stats = telemetry.band_preset_call_stats(telemetry.init_db(tmp_path / 't.db'), limit=100)
-    
+
     current = {'light': ['Unq1', 'Qualified', 'Unq2']}
     pool = ['Unq1', 'Qualified', 'Unq2']
     preset_stats = {'Unq1': {'ok': 0, 'fail': 0}, 'Qualified': {'ok': 0, 'fail': 0}, 'Unq2': {'ok': 0, 'fail': 0}}
-    
+
     suggested = tuning.suggest_band_orders(current, pool, preset_stats, band_preset_stats=band_stats)
-    
+
     # Qualified healthy first, then Unq1 then Unq2 (original relative order)
     assert suggested['light'][:2] == ['Qualified', 'Unq1']
     assert suggested['light'][2] == 'Unq2'
@@ -459,21 +459,21 @@ def test_pinned_band_freezes_file_order_despite_band_stats(tmp_path):
     """Pinned band keeps its file order even with band stats suggesting changes."""
     from helpers import tuning, telemetry
     import yaml
-    
+
     conn = telemetry.init_db(tmp_path / 't.db')
     for _ in range(12):
         telemetry.record_call(conn, 'p', 'Power', True, 0.1, None, band='light')
     conn.close()
-    
+
     band_stats = telemetry.band_preset_call_stats(telemetry.init_db(tmp_path / 't.db'), limit=100)
-    
+
     current = {'light': ['Fast', 'Default', 'Power']}
     pool = ['Fast', 'Default', 'Power']
     preset_stats = {'Fast': {'ok': 0, 'fail': 0}, 'Default': {'ok': 0, 'fail': 0}, 'Power': {'ok': 0, 'fail': 0}}
-    
+
     suggested = tuning.suggest_band_orders(current, pool, preset_stats, band_preset_stats=band_stats)
     pins = {'light': True}
-    
+
     from helpers import tuning as tmod
     # effective_band_orders applies pins after suggestion
     # but here we test that suggest respects pins (pin freeze happens in effective_band_orders)
@@ -559,3 +559,44 @@ def test_band_evidence_still_ranks_when_present(tmp_path):
     assert orders['light'] == ['High Power', 'Efficient', 'Default'], orders
     # heavy/medium untouched (no evidence)
     assert orders['heavy'] == ['High Power', 'Efficient', 'Default'], orders
+
+
+def test_band_cache_tracks_evidence_and_policy(tmp_path):
+    from unittest.mock import patch
+    from contextlib import closing
+    from helpers import telemetry as tel
+    policy = tmp_path / 'routing.yaml'
+    db = tmp_path / 'calls.db'
+    policy.write_text('auto_tune: true\nband_orders: {light: [B, A]}\n')
+
+    def rank(limit=200, pool=('A', 'B')):
+        result, applied = tuning.effective_band_orders(policy, db, pool, limit)
+        assert applied
+        return result
+
+    def seed(path, name):
+        with closing(tel.init_db(path)) as conn:
+            for _ in range(10):
+                tel.record_call(conn, 'p', name, True, 0.1, None, band='light')
+
+    tel.init_db(db).close()
+    with patch.object(tel, 'preset_call_stats', wraps=tel.preset_call_stats) as glob, \
+            patch.object(tel, 'band_preset_call_stats', wraps=tel.band_preset_call_stats) as band:
+        initial = rank()
+        assert initial['light'] == ['B', 'A']
+        rank()['light'].clear()
+        assert rank() == initial
+        assert (glob.call_count, band.call_count) == (0, 1)
+        seed(db, 'A')
+        assert rank()['light'] == ['A', 'B']
+        assert rank(9) == initial
+        assert rank(pool=['B'])['light'] == ['B']
+        assert tuning.write_pin(policy, 'light', True)
+        assert rank()['light'] == ['B', 'A']
+        assert tuning.write_pin(policy, 'light', False)
+        assert rank()['light'] == ['A', 'B']
+        new = tmp_path / 'replacement.db'
+        seed(new, 'B')
+        new.replace(db)
+        assert rank() == initial
+        assert glob.call_count == 0

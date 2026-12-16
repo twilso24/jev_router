@@ -1,6 +1,8 @@
 # jev_router
 
-Standalone TypeSafe Jev-based auto-routing for Agent Zero. Classifies each incoming chat message (task class, complexity, vision, delegation-worthiness) in one fast Jev batch and routes the LLM call to the best provider/model from your `_model_config` presets. An optional mid-chat profile switcher re-evaluates the agent profile as the task changes. Pure-code policy, never-raise fallback to the active preset.
+Jev Router **0.9.0** selects Agent Zero presets using TypeSafe Jev and routing policies. Mandatory restrictions can block dispatch.
+
+In global settings, choose **Data & Storage → Export rules (JSON)** and confirm. Keep `jev-preferences.json` private: it contains unencrypted targets and schedules. Scope IDs become numbered groups. This inventory cannot restore preferences; import and clear-rules controls are not included.
 
 No other plugins required: the plugin bundles its own Jev helper and installs the `typesafe-sdk` Python package automatically via its lifecycle hook.
 
@@ -27,7 +29,7 @@ No other plugins required: the plugin bundles its own Jev helper and installs th
 - **Model routing** per message via complexity band -> preset. ALL presets are first-class in every band (defaults: light->Fast, medium->Default, heavy->Power; full order per band in `routing-policy.yaml` `band_orders`, user-editable, re-read every call).
 - **Fast path**: trivial short conversational messages skip Jev entirely.
 - **Delegation advice**: when `delegate_worthy >= threshold`, a SystemMessage advisory suggests `call_subordinate`.
-- **Eligibility**: static provider include/exclude in `routing-policy.yaml`.
+- **Routing preferences**: express preferences or restrictions in chat. Ambiguous requests may require clarification.
 - **Schedules**: time-based provider exclude/prefer (first matching window wins, midnight wrap supported).
 - **Chat mentions**: per-message dials (`stop using zai`, `use venice`, `use free models`) with optional TTL (`tonight`, `today`, `for N hours`). Quoted content (fenced code blocks, comment lines, blockquotes, inline backtick spans) is stripped before parsing, so pasting policy examples or tool output cannot trigger dials.
 - **Circuit breaker**: auto-excludes providers on `breaker_threshold` build failures; recovers on success or cooldown expiry. Overrides all other rules for health.
@@ -52,12 +54,11 @@ On Agent Zero builds with per-attempt rate-limit admission, retries also reserve
 ### Telemetry & Auto-Tune (P2/P3)
 - **Real-call tracking**: Every routed model is instrumented at build time. Real API outcomes (ok/fail, duration, error) feed the circuit breaker and persist to the `calls` table.
 - **State-aware auto-tune**: Persisted `auto_tune` flag in `routing-policy.yaml`, defaulting ON when the key is absent (explicit values win; missing files fail safe to off). When ON, the router ranks band orders from live call outcomes on every call (`[auto-tune]` tag in reasons).
-- **Per-preset evidence floors**: a preset needs at least 10 own ok+fail observations before auto-tune will rank it; qualified presets rank healthy-first/failing-last, unproven presets keep their configured relative order behind them. One healthy call can never jump a preset to #1.
 - **Band pins**: pin any band in the panel to freeze its order against auto-tune, the performance dial, and auto-wire (manual wins). The panel shows a change feed of what auto-tune promoted and why.
 - **Performance dial**: `cost saver` / `balanced` / `max quality` re-ranks band emphasis on every call; explicit emphasis outranks auto-tune, pinned bands keep file order. Preset names without an exact tier entry classify by weighted keywords (power/max/expensive/unhinged vs fast/cheap/free/local/efficiency), so verbose pool names like *High Power and Free* tier correctly.
 - **Delegation 2.0**: gate recommendations inject a structured `JEVDIALOG` data block (profile, task class, confidence, reason). `advise` mode suggests, `auto` mode directs; opt-in auto-execution (off by default) upgrades confident delegations to first-action directives, once per message. Decision rows show `advised` / `directed` chips.
 
-Presets added to the chat pool become routable without hand-editing policy.
+- **Automatic wiring:** evaluates eligible presets outside dispatch and preserves manual assignments.
 
 - **Automatic wiring:** on the next routed call the router compares the live pool fingerprint with `routing-policy.yaml`, appends new presets to the **tail of every complexity band**, and prunes names that are no longer in the pool. One fingerprint change triggers one sync.
 - **Names stay opaque:** a new preset starts as a fallback candidate, so promote it in the panel (or the live policy) to give it a useful position; there is no task-class matching by name.
@@ -70,7 +71,7 @@ Presets added to the chat pool become routable without hand-editing policy.
 - **Settings modal** (`Settings → External → Jev Router`): routing on/off, API key with env fallback, Jev model, HTTP timeout, judgment budget, delegation threshold/mode, new-chat pre-selection, dynamic profile switching (toggle, confidence, streak, cooldown), breaker threshold/cooldown.
 - **Right-canvas panel**: Shows routing stream, circuit-breaker state with reset buttons, and provider exclude chips.
 - **State-aware chips**: Each provider chip shows live state (⛔ tripped / excluded / failing / healthy) with live actions (click to reset breaker or toggle exclude).
-- **Diff-guarded polling**: 20s auto-refresh only updates the DOM when data changes (no flash, no typing clobber).
+- **Panel refresh**: pauses automatic polling in hidden tabs and protects unsaved drafts.
 - **Endpoints**: `/api/plugins/jev_router/routing_stats`, `/routing_breaker`, `/routing_policy` (read/write/tuning/set_auto_tune/wire_sync).
 
 ## Configuration
@@ -102,14 +103,16 @@ Presets added to the chat pool become routable without hand-editing policy.
 
 ## Inspect decisions
 ```bash
-/opt/venv-a0/bin/python /a0/usr/plugins/jev_router/report.py 20
+/usr/local/bin/python /a0/usr/plugins/jev_router/report.py 20
 ```
+
+Inside Agent Zero, reports use the same telemetry database as the routing hook. Outside the Agent Zero tree, pass the database path after the row limit: `python report.py 20 /path/to/jev_router_telemetry.db`.
 
 ## Tests
 ```bash
 cd /a0/usr/projects/jev_router && /opt/venv-a0/bin/python -m pytest tests/ -q
 ```
-**30 suites, 388 tests** covering pool, eligibility, fastpath, policy, router, signals, schedules, mentions, circuit breaker, call tracker, telemetry, tuning, webui data, bundled Jev helper, settings-UI wiring, extension behavior (no-key guard, failure-cache discipline), new-chat profile pre-selection (gate, decision logic, and hooks for both API and WebUI chat creation), and dynamic profile switching (policy state, streak/cooldown logic, and extension wiring), auto-wiring (band-order sync, pruning, wire state, route-trigger wiring, and the policy API action), per-file import isolation in the combined pytest run, and fit-aware routing (Jev fit/profile questions, constrained fit-honoring resolve, telemetry fit columns and migration, router config passthrough, extension profile wiring, and panel data exposure), plus the performance dial (tier ranks, fuzzy keyword tiers, pin protection), structured delegation advisory and auto-execution (session-scoped digest claims), and post-ship security hardening (atomic policy writes, generic API errors, task-class whitelist), plus framework-namespace import regression coverage (atomic policy writes under the live process import graph).
+Run the regression suite with `python -m pytest -q tests` in an isolated Agent Zero checkout.
 
 ## Safety boundaries
 **- The hook **never raises**.

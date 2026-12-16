@@ -19,22 +19,137 @@ from helpers.extension import Extension
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]
 DECISION_CACHE: Dict[str, tuple] = {}
 DECISION_CACHE_MAX = 32
-_LAST_WIRE_FP = None  # last pool fingerprint auto-wire synced against
 DEBUG_LOG = Path(os.environ.get('JEV_ROUTER_DEBUG_LOG') or '/a0/tmp/jev_router_debug.log')
 
 
-def _dbg(msg: str) -> None:
-    """Best-effort file log; makes hook execution observable."""
+def _dbg(msg, level: str = 'debug') -> None:
+    """Opt-in debug log; makes hook execution observable."""
     try:
-        from datetime import datetime as _dt
-        stamp = _dt.now().strftime('%H:%M:%S.%f')[:-3]
-        with open(DEBUG_LOG, 'a') as f:
-            f.write(stamp + ' ' + msg + chr(10))
+        from usr.plugins.jev_router.helpers import router_logging as _rl
+        _rl.debug('route', msg, level, path=DEBUG_LOG)
     except Exception:
         pass
 
 
 _dbg('module imported')
+
+
+DEFAULT_OUTPUT_RESERVE = 1024
+
+
+def _flatten_text(value, images=None) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    if isinstance(value, dict):
+        if images is not None and value.get('type') in ('image_url', 'input_image', 'image'):
+            images.append(1)
+            return ''
+        return ' '.join(f'{k} {_flatten_text(v, images)}' for k, v in value.items()
+                        if k not in ('id',))
+    if isinstance(value, (list, tuple)):
+        return ' '.join(_flatten_text(v, images) for v in value)
+    content = getattr(value, 'content', None)
+    if content is not None:
+        return _flatten_text(content, images)
+    return str(value)
+
+
+def _input_parts(call_data):
+    # Chat and native Responses are alternative projections, not additive.
+    projections = []
+    image_count = 0
+    for key in ('messages', 'responses_local_input_items', 'responses_input_items'):
+        if key == 'responses_input_items' and not call_data.get('previous_response_id'):
+            continue
+        images = []
+        lines = tuple(_flatten_text(item, images) for item in call_data.get(key) or [])
+        image_count = max(image_count, len(images))
+        # Skip identical projections and exact contiguous history excerpts.
+        text = '\n'.join(filter(None, lines))
+        if text and not any(text in old for old in projections):
+            projections.append(text)
+    tools = call_data.get('a0_responses_function_tools') or []
+    suffix = _flatten_text(tools) if tools else ''
+    return ['\n'.join(filter(None, (text, suffix))) for text in projections or ['']], image_count
+
+
+def _text_tokens(text):
+    if not text:
+        return 0
+    try:
+        from helpers.tokens import approximate_tokens
+        return int(approximate_tokens(text))
+    except Exception:
+        # Documented compatible fallback: ~4 characters per token.
+        return max(1, -(-len(text) // 4))
+
+
+def _input_budget(call_data):
+    alternatives, images = _input_parts(call_data)
+    tokens = call_data.get('prepared_input_tokens')
+    if tokens is None:
+        tokens = max(map(_text_tokens, alternatives))
+    trusted = call_data.get('prepared_media_tokens')
+    return tokens, images, trusted if type(trusted) is int and trusted > 0 else None
+
+
+def _candidate_input(parts, entry):
+    tokens, images, trusted = parts
+    if type(tokens) is not int or tokens < 0:
+        return None
+    if not images:
+        return tokens
+    if entry is not None and getattr(entry, 'vision', False) is not True:
+        return None
+    if trusted is not None:
+        return tokens + trusted
+    allowance = (getattr(entry, 'capabilities', None) or {}).get('image_tokens_per_image')
+    if type(allowance) is int and allowance > 0:
+        return tokens + images * allowance
+    return None
+
+
+def _estimate_prepared_input_tokens(call_data, entry=None):
+    return _candidate_input(_input_budget(call_data), entry)
+
+
+def _declared_output_limit(model):
+    kwargs = getattr(model, 'kwargs', None)
+    if not isinstance(kwargs, dict):
+        return None
+    body = kwargs.get('extra_body')
+    for source in (kwargs, body if isinstance(body, dict) else {}):
+        for key in ('max_completion_tokens', 'max_tokens', 'max_output_tokens'):
+            if key in source:
+                return source[key]
+    return None
+
+
+def _resolve_output_reserve(model, cfg):
+    declared = _declared_output_limit(model)
+    if declared is not None:
+        return declared if type(declared) is int and declared > 0 else None
+    if 'output_reserve' in cfg:
+        value = cfg.get('output_reserve')
+        return value if type(value) is int and value >= 0 else None
+    return DEFAULT_OUTPUT_RESERVE
+
+
+def _entry_fits(entry, prepared_count, reserve) -> bool:
+    if getattr(entry, 'output_reserve_unverified', False):
+        return False
+    declared = getattr(entry, 'output_reserve', None)
+    if type(declared) is int and declared > 0:
+        reserve = declared
+    limit = getattr(entry, 'ctx_length', None)
+    return (type(limit) is int and limit > 0
+            and type(prepared_count) is int and prepared_count >= 0
+            and type(reserve) is int and reserve >= 0
+            and prepared_count + reserve <= limit)
 
 
 def _plugin_cfg(agent) -> dict:
@@ -134,6 +249,26 @@ def _preset_effort(model) -> str:
     return value if isinstance(value, str) else ''
 
 
+def _billing_identity(model, entry):
+    conf = getattr(model, 'a0_model_conf', None)
+    kwargs = getattr(model, 'kwargs', None)
+    if entry is None or conf is None or not isinstance(kwargs, dict):
+        return False
+    # The transport can merge extra_body after model selection.
+    body = kwargs.get('extra_body', {})
+    if not isinstance(body, dict):
+        return False
+    routing_keys = {'model', 'models', 'model_list', 'fallback', 'fallbacks'}
+    if routing_keys.intersection(kwargs) or routing_keys.intersection(body):
+        return False
+    return (getattr(conf, 'provider', None) == entry.provider
+            and getattr(conf, 'name', None) == entry.model
+            and getattr(model, 'model_name', None) == f'{entry.provider}/{entry.model}'
+            and getattr(conf, 'api_base', None) == entry.api_base
+            and kwargs.get('api_base') == entry.api_base
+            and kwargs.get('base_url', entry.api_base) == entry.api_base)
+
+
 def _actual_entry(model, entry):
     """Use the created model's identity; a result entry can be stale."""
     conf = getattr(model, 'a0_model_conf', None)
@@ -150,7 +285,10 @@ def _actual_entry(model, entry):
         preset_name=getattr(entry, 'preset_name', name),
         api_base=getattr(entry, 'api_base', ''),
         ctx_length=getattr(entry, 'ctx_length', 0),
-        vision=getattr(entry, 'vision', False))
+        capabilities=dict(getattr(entry, 'capabilities', None) or {}),
+        vision=getattr(entry, 'vision', False),
+        output_reserve=getattr(entry, 'output_reserve', None),
+        output_reserve_unverified=getattr(entry, 'output_reserve_unverified', False))
 
 
 def _provider_catalog_peek():
@@ -230,7 +368,7 @@ def _observe_effort(model, *, disposition, origin, outcome, route_reason):
             chat['reasoning_effort'] = top_effort
         if nested_effort is not None:
             chat['extra_body.reasoning_effort'] = nested_effort
-        _dbg('effort_request ' + json.dumps({
+        _dbg(lambda: 'effort_request ' + json.dumps({
             'model': identity,
             'disposition': disposition,
             'origin': origin,
@@ -299,10 +437,11 @@ def _instrument(ext, model, entry, fallback_from_preset: str | None = None,
                        fallback=None, cold_start=False, cold_start_ms=None,
                        context_pressure=False, ctx_length=None, estimated_tokens=None):
             _on_call_outcome(ext, provider, preset, ok, duration, error, fallback,
-                             band=band)
+                             band=band, usage=usage)
 
         call_tracker.instrument(
             model, entry.provider, entry.preset_name, on_outcome,
+            model_name=getattr(entry, 'model', ''), capabilities=getattr(entry, 'capabilities', None),
             fallback_from_preset=fallback_from_preset)
     except Exception as exc:
         _dbg('instrument failed: ' + str(exc))
@@ -326,9 +465,10 @@ def _instrument_kept_model(ext, model, fallback_from_preset: str | None = None):
         def on_outcome(prov, preset, ok, duration, error, usage=None,
                        fallback=None, cold_start=False, cold_start_ms=None,
                        context_pressure=False, ctx_length=None, estimated_tokens=None):
-            _on_call_outcome(ext, prov, preset, ok, duration, error, fallback)
+            _on_call_outcome(ext, prov, preset, ok, duration, error, fallback, usage=usage)
 
         call_tracker.instrument(model, provider, name, on_outcome,
+                                model_name=getattr(conf, 'name', ''),
                                 fallback_from_preset=fallback_from_preset)
     except Exception as exc:
         _dbg('kept-model instrument failed: ' + str(exc))
@@ -336,7 +476,7 @@ def _instrument_kept_model(ext, model, fallback_from_preset: str | None = None):
 
 def _on_call_outcome(ext, provider, preset, ok, duration, error,
                      fallback_from_preset: str | None = None,
-                     band: str | None = None):
+                     band: str | None = None, usage=None):
     cfg = {}
     if ext is not None:
         try:
@@ -378,7 +518,10 @@ def _on_call_outcome(ext, provider, preset, ok, duration, error,
         try:
             tel_mod.record_call(conn, provider, preset, ok, duration, error,
                                 fallback_from_preset=fallback_from_preset,
-                                band=band)
+                                band=band,
+                                **{key: usage[key] for key in
+                                   ('input_tokens', 'output_tokens', 'cost_usd')
+                                   if isinstance(usage, dict) and key in usage})
         finally:
             conn.close()
     except Exception as exc:
@@ -393,23 +536,66 @@ async def _jev_query_fn(client, state, questions, model, timeout_s=2.0):
     return await jev.query(client, state, questions, model, timeout_s=timeout_s)
 
 
+def _instance_zone():
+    from helpers.localization import Localization
+    return Localization.get().get_timezone()
+
+
+class _BlockedTurn:
+    """Complete a denied turn locally. Never hold a provider or echo policy data."""
+
+    def __init__(self, rule=None, text=''):
+        self.text = text or {
+            'clarify_conflict': 'No available model meets all your routing restrictions. Which rule would you like to change?',
+            'clarify_intent': 'I could not verify the routing instructions. Please retry or clarify the requested restrictions.',
+            'clarify_project': 'I cannot verify a stable project ID. No rules were changed. Please specify this request or conversation instead.',
+            'clarify_task': 'I cannot verify a stable task ID. No rules were changed. Please specify this request or conversation instead.',
+            'confirm_global': 'Review the pending global routing preference.',
+            'global_saved': 'Global preference saved. It will apply when its conditions are met.',
+            'invalid_confirmation': 'This confirmation is invalid, expired, or belongs to another conversation.',
+            'clarify_scope': 'I can apply this to one request only. Should I proceed for this request?',
+            'capacity': 'No eligible model has a verified context window large enough for this request and reply.',
+            'clarify_time': 'What deadline and time zone should I use for this restriction?',
+            'clarify_target': 'Which exact provider should this routing instruction apply to?',
+            'billing_unverified': 'No available model has verified coverage for your billing requirements.',
+            'clarify': 'I cannot verify free coverage. Which billing constraint should apply?',
+        }.get(rule, 'No eligible model is available under the current routing rules. '
+                    'Check your model availability and restrictions.')
+
+    async def unified_turn(self, **kwargs):
+        import json
+        from helpers.llm_result import LLMResult
+
+        result = LLMResult.non_llm()
+        result.response = json.dumps({
+            'tool_name': 'response',
+            'tool_args': {'text': self.text},
+        })
+        return result
+
+
 class JevRouteChatCall(Extension):
     """Route the chat model per jev_router policy; fall back silently."""
 
     async def execute(self, call_data: Dict[str, Any] = None, **kwargs: Any) -> None:
         if call_data is None:
             return
+        protected = False
+        _clear_context = None
+        _clear_delivery = ''
         _dbg('execute entry')
         try:
             cfg = _plugin_cfg(self.agent)
-            _dbg(f'cfg keys={sorted(cfg.keys())}')
+            _dbg(lambda: f'cfg keys={sorted(cfg.keys())}')
             from usr.plugins.jev_router.helpers.gate import routing_allowed_agent
             if not routing_allowed_agent(self.agent, cfg):
                 _dbg('early return: routing disabled (global or per-chat)')
                 return  # global off OR per-chat off → no routing
+            protected = True
             if not _has_api_key(cfg):
-                _dbg('early return: no TypeSafe API key configured; keeping framework model')
-                return  # never build a keyless Jev client; skip routing entirely
+                # No judgment is possible; do not authorize an unchecked model.
+                call_data['model'] = _BlockedTurn()
+                return
 
             from usr.plugins.jev_router.helpers import messages as msg_mod
             from usr.plugins.jev_router.helpers import mentions as mentions_mod
@@ -417,9 +603,13 @@ class JevRouteChatCall(Extension):
             from usr.plugins.jev_router.helpers import router as router_mod
 
             msgs = call_data.get('messages') or []
-            text = msg_mod.extract_user_text(msg_mod.last_human_text(msgs))
+            current = getattr(self.agent, 'last_user_message', None)
+            view = msg_mod.routing_input(msgs, current)
+            _clear_context = getattr(getattr(self, 'agent', None), 'context', None)
+            _clear_delivery = view.delivery_id
+            text = view.text
             import hashlib
-            digest = hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:16]
+            digest = view.digest
 
             # Read observability settings from plugin config (needed for cache key)
             obs_fallback = cfg.get('obs_fallback_enabled', True)
@@ -427,28 +617,27 @@ class JevRouteChatCall(Extension):
             obs_shadow = cfg.get('obs_shadow_enabled', True)
 
             entries = _pool_entries()
+            parts = _input_budget(call_data)
+            prepared_count, images, trusted = parts
+
+            def candidate_input(entry):
+                return _candidate_input(parts, entry)
+
+            reserve = call_data.get('output_reserve')
+            if reserve is None:
+                reserve = _resolve_output_reserve(call_data.get('model'), cfg)
+            if reserve is None:
+                call_data['model'] = _BlockedTurn('capacity')
+                return
             fingerprint = pool_mod.pool_fingerprint(entries)
             policy_path = PLUGIN_ROOT / 'routing-policy.yaml'
-            # Auto-wire: re-sync band orders with the live pool on every
-            # chat-model call. The sync itself only writes on real changes
-            # (adds/prunes), retries are cheap, and running every turn heals
-            # hand-edited or externally modified band orders that a pool
-            # fingerprint guard would miss. Sync failures never affect
-            # routing.
-            try:
-                from usr.plugins.jev_router.helpers import auto_wire
-                auto_wire.sync_band_orders(
-                    policy_path,
-                    [e.preset_name for e in entries],
-                    PLUGIN_ROOT / 'wire-state.json')
-            except Exception as exc:
-                _dbg('auto-wire sync failed: ' + str(exc))
-            global _LAST_WIRE_FP
-            _LAST_WIRE_FP = fingerprint
             _ctx = getattr(self, 'agent', None)
-            session_id = str(
-                getattr(getattr(_ctx, 'context', None), 'id', '')
-                or getattr(_ctx, 'context_id', '') or '')
+            def current_session_id():
+                agent = getattr(self, 'agent', None)
+                return str(getattr(getattr(agent, 'context', None), 'id', '')
+                           or getattr(agent, 'context_id', '') or '')
+
+            session_id = current_session_id()
             sess_sig = hashlib.sha256(','.join(
                 mentions_mod.session_excludes(session_id)).encode(
                 'utf-8', 'replace')).hexdigest()[:8]
@@ -470,60 +659,182 @@ class JevRouteChatCall(Extension):
             else:
                 cache_key = (f'{session_id}:{digest}:{fingerprint}:{sess_sig}:'
                              f'{agent_profile}:{jev_model_key}:{obs_key}:{policy_revision}')
-            cached = DECISION_CACHE.get(cache_key) if cache_key is not None else None
-            if cached is not None:
-                entry, reason = cached
-                _dbg(f'cache_hit key={cache_key[:32]}... entry={entry is not None} reason_len={len(reason) if reason else 0}')
-                if entry is not None:
-                    if hasattr(entry, 'provider') and hasattr(entry, 'model'):
-                        # Cache the immutable routing decision, not a mutable
-                        # model wrapper. Rebuild for this turn's effort owner.
-                        model = _make_model_factory(self)(entry)
-                    else:
-                        # Legacy in-process cache entry: snapshot it rather
-                        # than sharing or editing its mutable kwargs.
-                        model = entry
-                        entry = None
-                    cached_result = SimpleNamespace(
-                        model=model, entry=entry,
-                        band='', reason=reason, fallback=False)
-                    call_data['model'] = _prepare_routed_model(
-                        self, cached_result, fallback_from_preset=None)
+            if not session_id or not view.delivery_id or cfg.get('single_owner_preferences') is True:
+                cache_key = None
+            live = router_mod.live_revision
+            if not callable(live):
+                call_data['model'] = _BlockedTurn()
                 return
+            else:
+                revision, tuning = live(entries, policy_path)
+                if tuning:
+                    cache_key = None
+                elif cache_key:
+                    settings = hashlib.sha256(repr(cfg).encode()).hexdigest()
+                    cache_key += f':{revision}:{settings}:{parts!r}:{reserve!r}'
+
+            headroom = None
+
+            def observe_pressure(entry):
+                if headroom is None:
+                    return
+                try:
+                    from usr.plugins.jev_router.helpers import local_model_tracker
+                    local_model_tracker.record_context_pressure(
+                        entry.provider, entry.ctx_length, entry.ctx_length - headroom,
+                        model=entry.model, capabilities=getattr(entry, 'capabilities', None))
+                except Exception:
+                    pass  # Telemetry cannot veto a checked handoff.
+
+            def publish(prepared, entry):
+                nonlocal headroom
+                prepared_count = candidate_input(entry)
+                if images and (entry is None or not _entry_fits(entry, prepared_count, reserve)):
+                    DECISION_CACHE.pop(cache_key, None)
+                    call_data['model'] = _BlockedTurn('capacity')
+                    return False
+                # Construction can change the reply budget after selection. Only
+                # a candidate with a known window can be checked; others keep
+                # their existing exemption from capacity checks.
+                window = getattr(entry, 'ctx_length', None)
+                if type(window) is int and window > 0:
+                    from usr.plugins.jev_router.helpers.pool import _reply_limit
+                    final_limit, invalid = _reply_limit(
+                        {'kwargs': getattr(prepared, 'kwargs', None)})
+                    budget = final_limit or getattr(entry, 'output_reserve', None) or reserve
+                    if invalid or not _entry_fits(
+                            SimpleNamespace(ctx_length=window), prepared_count, budget):
+                        DECISION_CACHE.pop(cache_key, None)
+                        call_data['model'] = _BlockedTurn('capacity')
+                        return False
+                    headroom = window - prepared_count - budget
+                if current_session_id() != session_id:
+                    DECISION_CACHE.pop(cache_key, None)
+                    call_data['model'] = _BlockedTurn('clarify_scope')
+                    return False
+                call_data['model'] = prepared
+                return True
+
+            def still_allowed(model, entry):
+                actual = _actual_entry(model, entry)
+                return router_mod.authorized_result(
+                    model, entry, actual, _pool_entries(), policy_path, revision, session_id,
+                    text, view.attachments)
+
+            cached = DECISION_CACHE.get(cache_key) if cache_key is not None else None
+            if cached is not None and len(cached) == 3:
+                entry, reason, band = cached
+                try:
+                    model = (_make_model_factory(self)(entry)
+                             if hasattr(entry, 'provider') else entry)
+                    fits = (not hasattr(entry, 'provider')
+                            or _entry_fits(entry, candidate_input(entry), reserve))
+                    if model is not None and fits and still_allowed(model, entry):
+                        cached_result = SimpleNamespace(
+                            model=model, entry=entry if hasattr(entry, 'provider') else None,
+                            band=band, reason=reason, fallback=False)
+                        prepared = _prepare_routed_model(
+                            self, cached_result, fallback_from_preset=None)
+                        if publish(prepared, entry):
+                            observe_pressure(entry)
+                        return
+                except Exception:
+                    _dbg('cached model unavailable; retrying selection')
+                DECISION_CACHE.pop(cache_key, None)
             elif cache_key is not None:
                 _dbg(f'cache_miss key={cache_key[:32]}...')
 
-            advice_pending = {'text': None}
+            from usr.plugins.jev_router.helpers.profile_catalog import Catalog, snapshot
 
-            attachments = ['image'] if msg_mod.has_image_parts(msgs) else []
+            def delegation_catalog():
+                try:
+                    from helpers import projects, settings, subagents
+                    scope = projects.get_context_project_name(self.agent.context)
+                    return snapshot(subagents.get_agents_list(project_name=scope),
+                                    scope=scope, default=settings.get_settings().get('agent_profile'),
+                                    capabilities=cfg.get('profile_capabilities') or {})
+                except Exception:
+                    return Catalog(None, None, ())
+
+            offered = delegation_catalog()
+            advice_text = None
+
             result = await router_mod.route(
                 cfg=cfg,
                 entries=entries,
                 policy_path=policy_path,
                 message=text,
-                attachments=attachments,
+                attachments=list(view.attachments),
+                delivery_id=view.delivery_id,
+                classification_context=getattr(_ctx, 'context', None),
+                credential=self._jev_credential(),
+                input_digest=view.digest,
                 query_fn=_jev_query_fn,
+                instance_zone=_instance_zone,
                 client=self._jev_client(),
                 jev_model=self._jev_model(),
                 model_factory=_make_model_factory(self),
                 telemetry_path=self._telemetry_path(),
                 session_id=session_id,
                 agent_profile=agent_profile,
+                delegation_catalog=offered,
+                prepared_input_tokens=prepared_count,
+                candidate_input=candidate_input if images else None,
+                estimated_media=bool(images and trusted is None),
+                defer_pressure=True,
+                output_reserve=reserve,
                 obs_fallback=obs_fallback,
                 obs_session=obs_session,
                 obs_shadow=obs_shadow,
             )
 
-            advice_pending['text'] = getattr(result, 'advice', None)
+            if getattr(result, 'disposition', None) == 'blocked':
+                rule = getattr(result, 'rule', None)
+                text = (getattr(result, 'reason_human', '')
+                        if rule in ('confirm_global', 'global_saved') else '')
+                call_data['model'] = _BlockedTurn(rule, text)
+                return
+            if not still_allowed(result.model, getattr(result, 'entry', None)):
+                call_data['model'] = _BlockedTurn()
+                return
+
+            expires = getattr(result, 'expires_at', None)
+            if expires is not None:
+                from datetime import datetime as dt, UTC
+                cache_key = None
+                if dt.now(UTC) >= expires:
+                    call_data['model'] = _BlockedTurn('clarify_time')
+                    return
+            advice_text = getattr(result, 'advice', None)
             _dbg(f'routed fallback={result.fallback} reason={result.reason[:80]}')
             fallback_preset = getattr(result, 'intended_preset', None)
             if result.model is not None:
                 routed_entry = getattr(result, 'entry', None)
-                call_data['model'] = _prepare_routed_model(
+                prepared = _prepare_routed_model(
                     self, result, fallback_from_preset=fallback_preset)
+                if cfg.get('single_owner_preferences') is True:
+                    from usr.plugins.jev_router.helpers import preference_store
+                    import time as wall_clock
+                    store = preference_store.open_installed()
+                    version, _ = store.snapshot({'conversation': session_id}, now=wall_clock.time())
+                    if (not session_id or current_session_id() != session_id
+                            or (store.owner, version) != getattr(result, 'preference_version', None)):
+                        call_data['model'] = _BlockedTurn('clarify_scope')
+                        return
+                if expires is not None and dt.now(UTC) >= expires:
+                    call_data['model'] = _BlockedTurn('clarify_time')
+                    return
+                check = getattr(result, 'billing_check', None)
+                if check is not None:
+                    cache_key = None
+                    if not check(routed_entry) or not _billing_identity(prepared, routed_entry):
+                        call_data['model'] = _BlockedTurn('billing_unverified')
+                        return
+                if not publish(prepared, routed_entry):
+                    return
                 # Cache successful judgments only: fallbacks (Jev failure,
                 # empty pool, compromise) must retry on the next message.
-                if cache_key is not None:
+                if cache_key is not None and not result.fallback:
                     if len(DECISION_CACHE) >= DECISION_CACHE_MAX:
                         DECISION_CACHE.pop(next(iter(DECISION_CACHE)))
                     # Cache the resolved identity, not the router's possibly stale
@@ -532,7 +843,7 @@ class JevRouteChatCall(Extension):
                                 if routed_entry is not None else None)
                     DECISION_CACHE[cache_key] = (
                         resolved if resolved is not None else result.model,
-                        result.reason)
+                        result.reason, getattr(result, 'band', ''))
             else:
                 # keep-model fallback: still track the framework model's
                 # real outcomes (telemetry + breaker feedback)
@@ -545,19 +856,52 @@ class JevRouteChatCall(Extension):
                     origin='retained', outcome='unchanged',
                     route_reason=getattr(result, 'reason', ''))
 
-            if advice_pending['text']:
+            if (advice_text and offered.entries and current_session_id() == session_id
+                    and offered == delegation_catalog()):
                 try:
-                    from python.helpers.message import SystemMessage
+                    from langchain_core.messages import SystemMessage
                     msgs = call_data.get('messages')
                     if isinstance(msgs, list):
-                        msgs.append(SystemMessage(content=advice_pending['text']))
+                        advice = SystemMessage(content=advice_text)
+                        # Only estimate the incremental message, not the history.
+                        if headroom is not None:
+                            extra = _estimate_prepared_input_tokens({'messages': [advice]})
+                            if 0 < extra <= headroom:
+                                msgs.append(advice)
+                                headroom -= extra
+                        else:
+                            msgs.append(advice)
                 except Exception:
                     pass  # advisory only; never break routing
+            if result.model is not None:
+                observe_pressure(routed_entry)
+                if cfg.get('shadow_collection') is True and obs_shadow is True:
+                    try:
+                        from usr.plugins.jev_router.helpers import shadow_worker
+                        if result.shadow_ids and routed_entry.preset_id:
+                            shadow_worker.submit(cfg, session_id, result, revision)
+                    except Exception:
+                        pass  # Optional diagnostics must never change the published model.
         except Exception:
             import traceback
             _dbg('EXECUTE ERROR: ' + traceback.format_exc())
-            # never break the LLM call; keep framework model
+            if protected:
+                call_data['model'] = _BlockedTurn()
             return
+        finally:
+            if _clear_context is not None and _clear_delivery:
+                try:
+                    from usr.plugins.jev_router.helpers import signals as _signals
+                    _signals.clear_delivery(_clear_context, _clear_delivery)
+                except Exception:
+                    pass
+
+    def _jev_credential(self):
+        import os
+        from usr.plugins.jev_router.helpers import jev as jev_mod
+        from usr.plugins.jev_router.helpers import signals as signals_mod
+        key = jev_mod.resolve_api_key(self._jev_config(), os.environ)
+        return signals_mod.credential_digest(key)
 
     def _jev_config(self) -> dict:
         try:
@@ -581,10 +925,7 @@ class JevRouteChatCall(Extension):
         return jev_mod.get_client(key, self._jev_model(), timeout)
 
     def _telemetry_path(self) -> Path:
-        try:
-            from helpers import files
-            base = Path(files.get_abs_path('tmp'))
-        except Exception:
-            base = PLUGIN_ROOT
-        base.mkdir(parents=True, exist_ok=True)
-        return base / 'jev_router_telemetry.db'
+        from usr.plugins.jev_router.helpers import telemetry
+        db = telemetry.default_db_path()
+        db.parent.mkdir(parents=True, exist_ok=True)
+        return db

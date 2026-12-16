@@ -22,10 +22,11 @@ def _load_ext(recorded):
     fake_helpers_ext = types.ModuleType('helpers.extension')
     fake_helpers_ext.Extension = type('Extension', (), {})
 
-    fake_messages = types.ModuleType('usr.plugins.jev_router.helpers.messages')
-    fake_messages.last_human_text = lambda msgs: msgs
-    fake_messages.extract_user_text = lambda raw: 'msg'
-    fake_messages.has_image_parts = lambda msgs: False
+    spec = importlib.util.spec_from_file_location(
+        'usr.plugins.jev_router.helpers.messages',
+        Path(__file__).resolve().parents[1] / 'helpers/messages.py')
+    fake_messages = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fake_messages)
 
     fake_mentions = types.ModuleType('usr.plugins.jev_router.helpers.mentions')
     fake_mentions.parse = lambda text, providers: SimpleNamespace(
@@ -50,6 +51,9 @@ def _load_ext(recorded):
             entry=SimpleNamespace(provider='prov', preset_name='Fast'))
 
     fake_router.route = fake_route
+    # These unit tests isolate instrumentation; b1_loop exercises real authorization.
+    fake_router.live_revision = lambda entries, path: ('fixed', False)
+    fake_router.authorized_result = lambda *args: True
 
     fake_jev = types.ModuleType('usr.plugins.jev_router.helpers.jev')
     fake_jev.resolve_api_key = lambda cfg, env: 'test-key'

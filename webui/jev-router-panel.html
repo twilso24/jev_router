@@ -1,6 +1,8 @@
 <div class="jev-panel">
   <header class="jev-header">
     <h1 class="jev-title">Jev Router</h1>
+    <button type="button" class="jev-btn btn-secondary jev-btn-sm jev-refresh"
+            title="Refresh now" aria-label="Refresh Jev Router panel">Refresh</button>
   </header>
 
   <section class="jev-card">
@@ -12,6 +14,13 @@
       </div>
     </div>
     <div class="jev-recent" aria-live="polite">Loading…</div>
+  </section>
+
+  <section class="jev-card">
+    <h2 class="jev-card-title">Shadow comparisons · current chat</h2>
+    <label><input type="checkbox" class="jev-history"> Show retained history, including legacy decisions</label>
+    <div class="jev-shadow" role="status" style="overflow-wrap:anywhere"></div>
+    <small>Latest policy pair within 200 records. Disagreement measures different choices, not answer quality.</small>
   </section>
 
   <section class="jev-card">
@@ -797,10 +806,53 @@ function initPanel(root) {
 
   let lastDecSig = '';
   let lastBrSig = '';
+  let destroyed = false;
+  let generation = 0;
+  let cyclePromise = null;
+  let cycleQueued = false;
+  let policyRevision = null;
+  let statusTimers = [];
+  const alive = (gen) => !destroyed && gen === generation;
+  const later = (fn, ms) => {
+    const id = setTimeout(() => {
+      statusTimers = statusTimers.filter(x => x !== id);
+      fn();
+    }, ms);
+    statusTimers.push(id);
+    return id;
+  };
 
-  const refresh = async () => {
+  const historyToggle = q('.jev-history');
+  const loadShadow = async (gen) => {
+    const box = q('.jev-shadow');
+    if (!box || !historyToggle) return;
+    const context = globalThis.getContext?.();
+    const historical = historyToggle.checked;
+    if (!context) { box.textContent = 'Select a chat to view comparisons.'; return; }
+    const current = () => alive(gen) && globalThis.getContext?.() === context && historyToggle.checked === historical;
+    box.textContent = 'Loading comparisons...';
+    try {
+      const report = await callJsonApi('plugins/jev_router/routing_shadow', {context, historical, limit: 200});
+      if (!current()) return;
+      if (!report.ok) throw new Error();
+      const {summary: m, latest, worker} = report;
+      const rate = m.disagreement_rate === null ? 'No data' : `${(100*m.disagreement_rate).toFixed(1)}% disagreement`;
+      box.textContent = [report.disabled ? 'Collection off.' : 'Collection configured.',
+        `${rate} (${m.disagreements} of ${m.valid_pairs} valid pairs). Skipped: ${m.skipped}.`,
+        latest ? `Latest selection: ${latest.actual}. Predicted: ${latest.predicted}.` : '',
+        historical ? `Legacy decisions: ${report.total} (excluded from rate).` : '',
+        worker ? `Installation since worker start: ${worker.unsampled} unsampled, ${worker.dropped} dropped, ${worker.errors} errors.` : ''
+      ].filter(Boolean).join(' ');
+    } catch {
+      if (current()) box.textContent = 'Comparisons unavailable. Select a chat and refresh.';
+    }
+  };
+  if (historyToggle) historyToggle.onchange = () => cycle({manual: true});
+
+  const loadDecisions = async (gen) => {
     try {
       const s = await callJsonApi('plugins/jev_router/routing_stats', { limit: 20 });
+      if (!alive(gen)) return;
       const dec = (s && s.ok && s.recent) ? s.recent : [];
       const dsig = JSON.stringify(dec);
       if (dsig !== lastDecSig) {
@@ -811,8 +863,15 @@ function initPanel(root) {
         else if (!dec.length) box.appendChild(el('div', 'jev-empty', 'no decisions yet'));
         else dec.forEach(d => box.appendChild(decisionRow(d)));
       }
+    } catch (e) {
+      if (alive(gen)) q('.jev-status').textContent = 'load error';
+    }
+  };
 
+  const loadBreaker = async (gen) => {
+    try {
       const br = await callJsonApi('plugins/jev_router/routing_breaker', {});
+      if (!alive(gen)) return;
       const snap = (br && br.snapshot) ? br.snapshot : [];
       const bsig = JSON.stringify(snap);
       if (bsig !== lastBrSig) {
@@ -822,12 +881,41 @@ function initPanel(root) {
         if (!snap.length) bb.appendChild(el('div', 'jev-empty', 'all providers healthy'));
         else snap.forEach(p => bb.appendChild(breakerRow(p, async provider => {
           await callJsonApi('plugins/jev_router/routing_breaker', { action: 'reset', provider: provider });
-          refresh();
+          cycle({ manual: true });
         })));
       }
     } catch (e) {
-      q('.jev-status').textContent = 'load error';
+      if (alive(gen)) q('.jev-status').textContent = 'load error';
     }
+  };
+
+  const cycle = (opts = {}) => {
+    if (destroyed || (document.hidden && !opts.manual)) return Promise.resolve();
+    if (cyclePromise) {
+      if (opts.manual) cycleQueued = true;
+      return cyclePromise;
+    }
+    const gen = ++generation;
+    root.setAttribute('aria-busy', 'true');
+    cyclePromise = (async () => {
+      try {
+        await Promise.all([
+          loadDecisions(gen),
+          loadShadow(gen),
+          loadBreaker(gen),
+          loadTuning(gen),
+          loadPresets(),
+        ]);
+      } finally {
+        if (gen === generation) root.setAttribute('aria-busy', 'false');
+        cyclePromise = null;
+        if (cycleQueued && !destroyed) {
+          cycleQueued = false;
+          cycle({manual: true});
+        }
+      }
+    })();
+    return cyclePromise;
   };
 
   const applyChips = () => {
@@ -842,23 +930,35 @@ function initPanel(root) {
   // --- Model presets: inline plain-text descriptions ---
   let lastPresetsSig = '';
   let saveBusy = false;
+  let presetGeneration = 0;
+  let savedNoticeTimer;
+  const editingPreset = () => saveBusy || q('.jev-preset-row.edited') ||
+    q('.jev-preset-desc-input:focus');
 
   const loadPresets = async () => {
+    if (editingPreset()) return;
+    const generation = ++presetGeneration;
     try {
       const r = await callJsonApi('plugins/jev_router/routing_presets', { action: 'list' });
-      const presets = (r && r.ok && r.presets) ? r.presets : [];
+      if (generation !== presetGeneration || editingPreset()) return;
+      if (!r?.ok || !Array.isArray(r.presets)) throw new Error('Invalid preset list');
+      const presets = r.presets;
       const sig = JSON.stringify(presets);
       if (sig !== lastPresetsSig) {
         lastPresetsSig = sig;
         renderPresets(presets);
       }
     } catch (e) {
-      q('.jev-presets-list').textContent = 'load error';
+      if (generation === presetGeneration && !editingPreset()) {
+        q('.jev-preset-status').textContent = 'Unable to refresh presets';
+      }
     }
   };
 
-  const saveDescription = async (name, inputEl, rowEl) => {
+  const saveDescription = async (preset, inputEl) => {
+    const name = preset.name;
     if (saveBusy) return;
+    clearTimeout(savedNoticeTimer);
     const desc = inputEl.value;
     const status = q('.jev-preset-status');
     if (desc.length > 300) {
@@ -869,21 +969,27 @@ function initPanel(root) {
       status.textContent = name + ': description cannot be empty';
       return;
     }
+    const saveGeneration = ++presetGeneration; // Invalidate reads started before this write.
     saveBusy = true;
     status.textContent = 'saving ' + name + '…';
     try {
       const r = await callJsonApi('plugins/jev_router/routing_presets', {
         action: 'describe', name: name, description: desc
       });
+      if (saveGeneration !== presetGeneration) return;
       if (r.ok) {
-        status.textContent = name + ': saved ✓';
-        rowEl.classList.remove('edited');
-        setTimeout(() => { status.textContent = ''; }, 2000);
+        preset.description = desc;
+        lastPresetsSig = '';
+        inputEl.oninput();
+        status.textContent = inputEl.value === desc ? name + ': saved' : name + ': newer edits unsaved';
+        if (inputEl.value === desc) {
+          savedNoticeTimer = setTimeout(() => { status.textContent = ''; }, 2000);
+        }
       } else {
         status.textContent = name + ': ' + (r.error || 'save failed');
       }
     } catch (e) {
-      status.textContent = name + ': network error';
+      if (saveGeneration === presetGeneration) status.textContent = name + ': network error';
     }
     saveBusy = false;
   };
@@ -921,11 +1027,11 @@ function initPanel(root) {
       
       const saveBtn = el('button', 'jev-btn btn-primary jev-btn-sm jev-preset-save', 'Save');
       saveBtn.type = 'button';
-      saveBtn.onclick = () => saveDescription(p.name, input, row);
+      saveBtn.onclick = () => saveDescription(p, input);
       saveBtn.onkeydown = (ev) => {
         if (ev.key === 'Enter' && !ev.shiftKey) {
           ev.preventDefault();
-          saveDescription(p.name, input, row);
+          saveDescription(p, input);
         }
       };
       row.appendChild(saveBtn);
@@ -937,22 +1043,45 @@ function initPanel(root) {
   const applyAuto = () => {
     const on = q('.jev-auto-toggle').checked;
     stopAuto();
-    if (on) {
+    if (on && !destroyed) {
       root.__jevTimer = setInterval(() => {
-        if (!document.body.contains(root)) { stopAuto(); return; }
+        if (destroyed) { stopAuto(); return; }
+        if (!document.body.contains(root)) { if (root.__jevTeardown) root.__jevTeardown(); return; }
+        if (document.hidden) return;
         // Skip refresh if a description input is focused
         if (document.activeElement && document.activeElement.classList
             && document.activeElement.classList.contains('jev-preset-desc-input')) return;
-        refresh();
-        loadTuning();
-        loadPresets();
+        cycle();
       }, 20000);
     }
     try { localStorage.setItem(AUTO_KEY, on ? '1' : '0'); } catch (e) {}
   };
 
+  const onVisibility = () => {
+    if (destroyed || document.hidden) return;
+    if (q('.jev-auto-toggle').checked) cycle();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
+  const teardown = () => {
+    if (destroyed) return;
+    destroyed = true;
+    generation++;
+    stopAuto();
+    document.removeEventListener('visibilitychange', onVisibility);
+    statusTimers.forEach(id => clearTimeout(id));
+    statusTimers = [];
+    clearTimeout(savedNoticeTimer);
+    presetGeneration++;
+    root.__jevInit = null;
+    root.__jevTeardown = null;
+  };
+  root.__jevTeardown = teardown;
+
   q('.jev-chips-toggle').onchange = applyChips;
   q('.jev-auto-toggle').onchange = applyAuto;
+  const refreshBtn = q('.jev-refresh');
+  if (refreshBtn) refreshBtn.onclick = () => cycle({ manual: true });
   try {
     if (localStorage.getItem(CHIPS_KEY) === '0') q('.jev-chips-toggle').checked = false;
     if (localStorage.getItem(AUTO_KEY) !== '0') q('.jev-auto-toggle').checked = true;
@@ -985,11 +1114,11 @@ function initPanel(root) {
   };
   applyPresetsCollapse();
 
-  // Initial load
-  loadPresets();
-
   // --- Band Tuning ---
   let tuneOrders = null;
+  let tuneDirty = false;
+  let draftRevision = null;
+  let editVersion = 0;
   let tuneStats = {};
   let provStates = [];
   let exclSet = new Set();
@@ -1021,9 +1150,12 @@ function initPanel(root) {
       pinBtn.title = isPinned ? 'Unpin: return ' + band + ' to auto-ranking' : 'Pin: freeze this band order (manual wins)';
       pinBtn.onclick = async (ev) => {
         ev.stopPropagation();
+        if (!policyRevision) return;
         try {
-          const r = await callJsonApi('plugins/jev_router/routing_policy', { action: 'set_pin', band: band, pinned: !isPinned });
-          if (r && r.ok) { lastTuneSig = ''; await loadTuning(); }
+          const r = await callJsonApi('plugins/jev_router/routing_policy',
+            policyPayload({ action: 'set_pin', band: band, pinned: !isPinned }));
+          if (r && r.ok) { lastTuneSig = ''; await cycle({ manual: true }); }
+          else if (r && r.error === 'stale_revision') { await handleStale(q('.jev-tune-status')); }
         } catch (e) {}
       };
       pinBtn.onkeydown = (ev) => {
@@ -1075,6 +1207,9 @@ function initPanel(root) {
     const j = i + dir;
     if (j < 0 || j >= arr.length) return;
     const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+    if (!tuneDirty) draftRevision = policyRevision;
+    tuneDirty = true;
+    editVersion++;
     renderTuning();
   };
 
@@ -1103,15 +1238,22 @@ function initPanel(root) {
           if (ps.tripped) {
             await callJsonApi('plugins/jev_router/routing_breaker', { action: 'reset', provider: pr });
             st.textContent = 'breaker reset';
+            lastTuneSig = '';
+            await cycle({ manual: true });
           } else {
+            if (!policyRevision) { st.textContent = 'Policy unavailable - refresh before editing'; exclBusy = false; return; }
             const nex = new Set(exclSet);
             if (ps.excluded) nex.delete(pr); else nex.add(pr);
-            const r = await callJsonApi('plugins/jev_router/routing_policy', { action: 'write', exclude: [...nex] });
-            if (!r.ok) { st.textContent = 'error: ' + (r.error || '?'); }
-            else { exclSet = nex; st.textContent = 'saved'; setTimeout(() => { st.textContent = ''; }, 2000); }
+            const r = await callJsonApi('plugins/jev_router/routing_policy',
+              policyPayload({ action: 'write', exclude: [...nex] }));
+            if (!r.ok && r.error === 'stale_revision') { await handleStale(st); }
+            else {
+              if (!r.ok) { st.textContent = 'error: ' + (r.error || '?'); }
+              else { exclSet = nex; st.textContent = 'saved'; later(() => { st.textContent = ''; }, 2000); }
+              lastTuneSig = '';
+              await cycle({ manual: true });
+            }
           }
-          lastTuneSig = '';
-          await loadTuning();
         } catch (e2) { st.textContent = 'error'; }
         exclBusy = false;
         renderExcludes();
@@ -1209,11 +1351,31 @@ function initPanel(root) {
     lines.forEach((t2) => feed.appendChild(el('div', 'jev-decision-reason', t2)));
   };
 
-  const loadTuning = async () => {
+  const policyPayload = (extra) => (typeof policyRevision === 'string' && policyRevision)
+    ? { ...extra, revision: policyRevision } : (() => { throw new Error('Missing revision'); })();
+
+  const handleStale = async (st) => {
+    if (st) st.textContent = 'Policy changed elsewhere - reloading latest. Review and retry.';
+    lastTuneSig = '';
+    await cycle({ manual: true });
+  };
+
+  const loadTuning = async (gen) => {
     const st = q('.jev-tune-status');
     try {
       const t = await callJsonApi('plugins/jev_router/routing_policy', { action: 'tuning' });
+      if (!alive(gen)) return;
       if (!t.ok) { st.textContent = 'tuning error'; return; }
+      const revision = (typeof t.revision === 'string' && t.revision.trim()) ? t.revision : null;
+      if (!revision) policyRevision = null;
+      if (tuneDirty && revision && draftRevision !== revision) {
+        st.textContent = 'Policy changed elsewhere. Reopen the panel to discard edits and reload.';
+        return;
+      }
+      if (revision) policyRevision = revision;
+      const writable = revision !== null;
+      const applyBtn = q('.jev-tune-apply');
+      if (applyBtn) applyBtn.disabled = !writable;
       autoTune = t.auto_tune === true;
       const atChip = q('.jev-autotune-chip');
       if (atChip) {
@@ -1223,29 +1385,44 @@ function initPanel(root) {
       pinnedSet = new Set(Object.entries(t.pinned_bands || {})
         .filter(([, v]) => v).map(([b]) => b));
       const orders = autoTune ? (t.suggested || t.current) : t.current;
-      const sig = JSON.stringify([orders, t.stats || {}, t.provider_states || [], t.wire_state || null, t.unwired || [], t.pinned_bands || {}]);
+      const sig = JSON.stringify([orders, t.stats || {}, t.provider_states || [], t.wire_state || null, t.unwired || [], t.pinned_bands || {}, revision]);
       if (sig === lastTuneSig) return;
       lastTuneSig = sig;
-      tuneOrders = JSON.parse(JSON.stringify(orders));
+      if (!tuneDirty) tuneOrders = JSON.parse(JSON.stringify(orders));
       tuneStats = t.stats || {};
       provStates = Array.isArray(t.provider_states) ? t.provider_states : [];
       exclSet = new Set(provStates.filter(ps => ps.excluded).map(ps => ps.provider));
       if (!exclBusy) renderExcludes();
       renderWire(t.wire_state, t.unwired);
       renderTuning();
-      st.textContent = autoTune ? 'ranked from live telemetry' : 'auto-tune off';
-      if (autoTune) setTimeout(() => { const s2 = q('.jev-tune-status'); if (s2) s2.textContent = ''; }, 3000);
+      st.textContent = !writable ? 'Policy unavailable - read only until refreshed'
+        : (autoTune ? 'ranked from live telemetry' : 'auto-tune off');
+      if (writable && autoTune) later(() => { const s2 = q('.jev-tune-status'); if (s2) s2.textContent = ''; }, 3000);
       renderAutoFeed(t.current || {}, orders);
-    } catch (e) { st.textContent = 'tuning load error'; }
+    } catch (e) { if (alive(gen)) st.textContent = 'tuning load error'; }
   };  
 
   q('.jev-tune-apply').onclick = async () => {
     const st = q('.jev-tune-status');
+    const submitted = editVersion;
+    if (!policyRevision) { st.textContent = 'Policy unavailable - refresh before editing'; return; }
     if (!tuneOrders) { st.textContent = 'nothing to apply'; return; }
     try {
-      const r = await callJsonApi('plugins/jev_router/routing_policy', { action: 'write_band_orders', band_orders: tuneOrders });
+      const r = await callJsonApi('plugins/jev_router/routing_policy',
+        policyPayload({ action: 'write_band_orders', band_orders: tuneOrders }));
+      if (destroyed) return;
+      if (!r.ok && r.error === 'stale_revision') { await handleStale(st); return; }
+      if (r.ok) {
+        generation++;
+        if (r.revision) policyRevision = r.revision;
+        tuneDirty = submitted !== editVersion;
+        if (tuneDirty) draftRevision = r.revision || policyRevision; else draftRevision = null;
+        lastTuneSig = '';
+        cycle({manual: true});
+        if (tuneDirty) { st.textContent = 'Newer edits unsaved'; return; }
+      }
       st.textContent = r.ok ? 'applied - pin a band to keep a manual order' : ('error: ' + (r.error || '?'));
-      if (r.ok) setTimeout(() => { st.textContent = ''; }, 3000);
+      if (r.ok) later(() => { st.textContent = ''; }, 3000);
     } catch (e) { st.textContent = 'apply error'; }
   };
 
@@ -1255,9 +1432,12 @@ function initPanel(root) {
     atChip.tabIndex = 0;
     atChip.title = 'Toggle auto-tune (live telemetry band ranking)';
     const toggleAuto = async () => {
+      if (!policyRevision) { q('.jev-tune-status').textContent = 'Policy unavailable - refresh before editing'; return; }
       try {
-        const r = await callJsonApi('plugins/jev_router/routing_policy', { action: 'set_auto_tune', enabled: !autoTune });
-        if (r && r.ok) { lastTuneSig = ''; await loadTuning(); }
+        const r = await callJsonApi('plugins/jev_router/routing_policy',
+          policyPayload({ action: 'set_auto_tune', enabled: !autoTune }));
+        if (r && r.ok) { lastTuneSig = ''; await cycle({ manual: true }); }
+        else if (r && r.error === 'stale_revision') { await handleStale(q('.jev-tune-status')); }
       } catch (e) {}
     };
     atChip.onclick = toggleAuto;
@@ -1265,14 +1445,24 @@ function initPanel(root) {
       if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleAuto(); }
     };
   }
-  loadTuning();
-
-  root.__jevInit = { refresh };
-  refresh();
+  root.__jevInit = { refresh: () => cycle({ manual: true }) };
+  cycle();
 }
 
+const activePanels = new Set();
 function scan() {
-  document.querySelectorAll('.jev-panel').forEach(initPanel);
+  for (const root of [...activePanels]) {
+    if (!document.body.contains(root)) {
+      activePanels.delete(root);
+      if (typeof root.__jevTeardown === 'function') root.__jevTeardown();
+    }
+  }
+  document.querySelectorAll('.jev-panel').forEach(root => {
+    if (!root.__jevInit) {
+      initPanel(root);
+      activePanels.add(root);
+    }
+  });
 }
 
 const mo = new MutationObserver(scan);

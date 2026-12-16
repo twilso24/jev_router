@@ -374,3 +374,23 @@ def test_migrate_empty_list():
     migrated, changed = presets_editor.migrate_to_plain_text([])
     assert migrated == []
     assert changed == 0
+
+
+def test_routing_metadata_survives_editor_round_trip(tmp_path):
+    original = _sample_preset()
+    original['routing'] = {
+        'preset_id': 'alpha',
+        'bands': ['medium'],
+        'capabilities': {'local': True},
+    }
+    incoming = _sample_preset()
+    incoming['name'] = 'Renamed'
+    incoming['chat']['name'] = 'new/model'
+    edited = presets_editor.apply_edit(original, incoming)
+    assert edited['routing'] == original['routing']
+    assert edited['name'] == 'Renamed'
+    path = tmp_path / 'presets.yaml'
+    presets_editor.save_presets(path, [edited])
+    saved = yaml.safe_load(path.read_text())[0]
+    assert saved['routing'] == original['routing']
+    assert saved['routing']['preset_id'] == 'alpha'

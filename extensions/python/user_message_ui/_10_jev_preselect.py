@@ -59,6 +59,12 @@ def _context_id(context) -> str:
 
 def _delivery(data, message: str):
     mid = _clean(data, 'message_id')
+    if not mid:
+        try:
+            from usr.plugins.jev_router.helpers import dynamic_switch as _ds
+            mid = _ds.request_message_id()
+        except Exception:
+            mid = ''
     if mid:
         return 'message_id', mid, 'message_id_replay'
     digest = hashlib.sha256(
@@ -179,10 +185,13 @@ class JevPreselectUi(Extension):
                     'deduplication_scope': delivery[2],
                 }
                 context.set_data(_PRESELECT_MARK_KEY, event['decision_id'])
-                _dbg('profile_decision ' + json.dumps(
+                _dbg(lambda: 'profile_decision ' + json.dumps(
                     event, sort_keys=True, separators=(',', ':')))
 
-            if not default_profile or current_profile != default_profile:
+            from usr.plugins.jev_router.helpers import dynamic_switch as ds
+            selection = context.get_data(ds.SELECTION_KEY)
+            if (not default_profile or current_profile != default_profile
+                    or ds.selection_locked(selection, current_profile)):
                 _emit('no-op', 'manual_profile_lock')
                 return
 
@@ -193,39 +202,47 @@ class JevPreselectUi(Extension):
                 _emit('no-op', 'chat_preselect_disabled')
                 return
 
-            from usr.plugins.jev_router.helpers import jev as jev_mod
+            from usr.plugins.jev_router.helpers import jev as jev_mod, signals as budget_mod
             key = jev_mod.resolve_api_key(cfg, os.environ)
             if not key:
                 _emit('no-op', 'api_key_missing')
                 return
 
-            try:
-                from helpers import subagents
-                profiles = [a.name for a in subagents.get_agents_list()]
-            except Exception:
-                profiles = []
-            if not profiles:
+            from helpers import projects, subagents
+            from usr.plugins.jev_router.helpers.profile_catalog import snapshot
+
+            def catalog():
+                scope = projects.get_context_project_name(context)
+                return snapshot(subagents.get_agents_list(project_name=scope),
+                                scope=scope, default=_clean(settings_mod.get_settings(), 'agent_profile'),
+                                capabilities=cfg.get('profile_capabilities') or {})
+
+            profiles = catalog()
+            if not profiles.entries or profiles.default != current_profile:
                 _emit('no-op', 'profiles_unavailable')
                 return
 
             # One bounded Jev judgment. We are inside the live event loop
             # (async hook), so await directly — never asyncio.run here.
-            from typesafe_sdk import AsyncTypeSafeClient
+            from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
             model = str(cfg.get('jev_model') or 'jev-latest')
-            client = AsyncTypeSafeClient(
-                api_key=key, model=model,
-                timeout=float(cfg.get('jev_timeout') or 30))
-
             async def _query_fn(c, state, questions, m):
                 result = await jev_mod.query(c, state, questions, m)
                 if not isinstance(result, dict) or not isinstance(result.get('answers'), dict):
                     return {}
                 return result
 
-            decision = await preselect.run_outcome(
-                message, cfg, _query_fn, client, model, profiles,
-                float(cfg.get('jev_timeout_s') or 2.0),
-                previous_profile=current_profile or None)
+            async with AsyncTypeSafeClient(
+                api_key=key, model=model, retry=RetryPolicy(max_retries=0),
+                timeout=float(cfg.get('jev_timeout') or 30),
+            ) as client:
+                decision = await preselect.run_outcome(
+                    message, cfg, _query_fn, client, model, profiles,
+                    budget_mod.profile_budget(cfg, context, delivery),
+                    previous_profile=current_profile or None,
+                    classification_context=context,
+                    delivery_id=delivery[1] if delivery[0] == 'message_id' else '',
+                    credential=budget_mod.credential_digest(key))
 
             if decision.outcome == 'failed':
                 _emit('failed', decision.reason_code,
@@ -241,7 +258,8 @@ class JevPreselectUi(Extension):
                 return
 
             suggested = decision.suggested_profile
-            if not suggested:
+            if (not profiles.accept(suggested, catalog())
+                    or agent.config.profile != current_profile):
                 _emit('failed', 'profile_unavailable',
                       conf=decision.confidence,
                       flags=decision.flags, prereqs=decision.prerequisites)
@@ -258,12 +276,17 @@ class JevPreselectUi(Extension):
                 from initialize import initialize_agent
                 config = initialize_agent(
                     override_settings={'agent_profile': suggested})
+                if (config.profile != suggested or agent.config.profile != current_profile
+                        or context.get_data(ds.SELECTION_KEY) != selection
+                        ):
+                    return
                 context.config = config
                 agent.config = config
                 verified = getattr(getattr(agent, 'config', None), 'profile', None)
                 if (verified != suggested
                         or getattr(context.config, 'profile', None) != suggested):
                     raise RuntimeError('profile assignment not reflected')
+                ds.record_selection(context, 'preselected', suggested, delivery, profiles)
                 try:
                     from helpers.persist_chat import save_tmp_chat
                     save_tmp_chat(context)

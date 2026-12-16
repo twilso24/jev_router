@@ -13,7 +13,13 @@ from helpers import preselect
 
 CFG_AUTO = {'enabled': True, 'chat_preselect': True, 'delegation_mode': 'auto'}
 CFG_ADVISE = {'enabled': True, 'chat_preselect': True, 'delegation_mode': 'advise'}
-PROFILES = ['default', 'developer', 'researcher', 'hacker', 'agent0']
+from types import SimpleNamespace as Row
+from helpers.profile_catalog import snapshot
+
+NAMES = ['default', 'developer', 'researcher', 'hacker', 'agent0']
+PROFILES = snapshot([Row(name=n, enabled=True, description=n) for n in NAMES],
+    scope=None, default='agent0',
+    capabilities={'developer':['coding'], 'researcher':['research'], 'hacker':['security']})
 
 
 def test_gate_off_when_disabled():
@@ -291,6 +297,37 @@ def test_legacy_run_adapter_still_returns_tuple_and_agent0_on_errors():
     assert detailed.reason_code == 'query_error'
 
 
+def test_registry_specialist_revalidation():
+    from types import SimpleNamespace as Row
+    from helpers.profile_catalog import snapshot
+    rows = [Row(name='maker', description='Build software', enabled=True),
+            Row(name='developer', description='Disabled', enabled=False)]
+    def read(scope='alpha'):
+        return snapshot(rows, scope=scope, default='developer', capabilities={'maker': ['coding']})
+    offered = read()
+    assert offered.default is None
+    assert preselect.profile_for('coding', offered) == 'maker'
+    assert offered.accept('maker', read()) == 'maker'
+    assert offered.accept('developer', read()) is None
+    assert offered.accept('maker', read('beta')) is None
+    rows[0].description = 'Changed'
+    assert offered.accept('maker', read()) is None
+    rows[0].enabled = False
+    assert preselect.profile_for('coding', read()) is None
+    rows.clear()
+    assert offered.accept('maker', read()) is None
+
+
+def test_catalog_default_and_ambiguity():
+    from types import SimpleNamespace as Row
+    from helpers.profile_catalog import snapshot
+    rows = [Row(name=n, description=n, enabled=True) for n in ('a', 'b', 'main', 'agent0')]
+    catalog = snapshot(rows, scope=None, default='main', capabilities={'a':['coding'], 'b':['coding']})
+    assert preselect.profile_for('coding', catalog) is None
+    assert preselect.decide('chat', 1, catalog, CFG_AUTO)[0] == 'main'
+    assert preselect.decide_outcome('chat', 1, catalog, CFG_AUTO).suggested_profile == 'main'
+
+
 if __name__ == '__main__':
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     failed = 0
@@ -303,3 +340,39 @@ if __name__ == '__main__':
             print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
     print(f'--- {len(tests) - failed}/{len(tests)} passed')
     sys.exit(1 if failed else 0)
+
+
+def test_profile_names_are_not_capabilities():
+    assert preselect.profile_for('coding', NAMES) is None
+    assert preselect.decide('coding', .9, NAMES, CFG_AUTO)[0] is None
+
+
+def test_preselect_task_class_reused_by_routing():
+    async def run():
+        from helpers import signals
+        ctx, client = object(), object()
+        calls = []
+
+        async def query(c, state, questions, model):
+            calls.append(list(questions))
+            return {'answers': {
+                'task_class': {'type': 'choice', 'choice': 'coding',
+                               'confidence': 0.9},
+                'complexity': {'type': 'score', 'score': 1.0},
+                'vision_needed': {'type': 'noul', 'noul': 0.0},
+                'delegate_worthy': {'type': 'noul', 'noul': 0.0},
+            }}
+
+        outcome = await preselect.run_outcome(
+            'review this module', {'enabled': True}, query, client, 'm',
+            [], 5.0, classification_context=ctx, delivery_id='d1',
+            credential='cred')
+        assert outcome is not None and len(calls) == 1
+        sig = await signals.judge(
+            'review this module', [], query, client, 'm',
+            delivery_id='d1', classification_context=ctx, credential='cred')
+        assert sig is not None and sig.task_class == 'coding'
+        assert len(calls) == 2
+        assert 'task_class' not in calls[-1]
+
+    asyncio.run(run())

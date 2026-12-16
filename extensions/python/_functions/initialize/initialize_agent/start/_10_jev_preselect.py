@@ -7,11 +7,12 @@ single shared interception point BEFORE ``AgentConfig(profile=...)`` is built.
 Behavior:
 - Only for NEW chats (no context_id in the pending request body).
 - NEVER overrides an explicit ``agent_profile`` (user intent wins).
-- Gates: plugin enabled + chat_preselect + delegation_mode=auto + API key.
-- One bounded Jev task-class judgment; maps to an existing profile.
+- Gates: plugin enabled + chat_preselect + API key.
+- One bounded Jev profile judgment against enabled global entries.
 - Never raises; any failure leaves override_settings untouched.
 """
 import asyncio
+import hashlib
 import os
 import traceback
 
@@ -69,34 +70,83 @@ class JevPreselectProfile(Extension):
                 _dbg('skip: explicit agent_profile in request wins')
                 return
 
-            # 4. Validate against actually available profiles.
-            try:
-                from helpers import subagents
-                profiles = [a.name for a in subagents.get_agents_list()]
-            except Exception:
-                profiles = []
-            if not profiles:
-                _dbg('skip: no agent profiles available')
+            # Initialization has no verified project context. Defer scoped
+            # requests to user_message_ui; never trust a body-supplied scope.
+            if data.get('args') or any(body.get(k) for k in ('context', 'project', 'project_name')):
+                return
+
+            def caller_selected():
+                overrides = (data.get('kwargs') or {}).get('override_settings')
+                return overrides is not None and (
+                    not isinstance(overrides, dict) or 'agent_profile' in overrides)
+
+            if caller_selected():
+                return
+            from helpers import settings, subagents
+            from usr.plugins.jev_router.helpers.profile_catalog import snapshot
+
+            def catalog():
+                return snapshot(subagents.get_agents_list(project_name=None),
+                                scope=None, default=settings.get_settings().get('agent_profile'),
+                                capabilities=cfg.get('profile_capabilities') or {})
+
+            profiles = catalog()
+            if not profiles.default:
                 return
 
             # 5. One bounded Jev judgment.
-            from typesafe_sdk import AsyncTypeSafeClient
+            from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
             model = str(cfg.get('jev_model') or 'jev-latest')
-            client = AsyncTypeSafeClient(
-                api_key=key, model=model,
-                timeout=float(cfg.get('jev_timeout') or 30))
-
             async def _query_fn(c, state, questions, m):
                 return await jev_mod.query(c, state, questions, m)
 
-            profile, reason = asyncio.run(preselect.run(
-                message, cfg, _query_fn, client, model, profiles,
-                float(cfg.get('jev_timeout_s') or 2.0)))
-            _dbg('decision: ' + reason)
+            from usr.plugins.jev_router.helpers import signals
+            mid = body.get('message_id')
+            end = signals.classification_deadline(cfg)
+            data['_jev_init_budget'] = (mid.strip() if isinstance(mid, str) else '', end)
+            _budget = min(float(cfg.get('jev_timeout_s') or 2.0),
+                          float(cfg.get('jev_timeout') or 30), end - signals.time.monotonic())
+            if _budget <= 0:
+                return
+            attempt_end = min(end, signals.time.monotonic() + _budget)
 
-            # 6. Inject into initialize_agent kwargs (start-hook contract:
-            #    mutating data['kwargs'] reaches the wrapped function).
-            if profile:
+            async def _judge():
+                async with AsyncTypeSafeClient(
+                    api_key=key, model=model, retry=RetryPolicy(max_retries=0),
+                    timeout=float(cfg.get('jev_timeout') or 30),
+                ) as client:
+                    return await preselect.run_outcome(
+                        message, cfg, _query_fn, client, model, profiles,
+                        max(0, attempt_end - signals.time.monotonic()),
+                        previous_profile=profiles.default)
+
+            _coro = _judge()
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                decision = asyncio.run(_coro)
+            else:
+                import threading
+                _box = {}
+                def _runner():
+                    try:
+                        _box['v'] = asyncio.run(_coro)
+                    except BaseException as _e:
+                        _box['e'] = _e
+                _th = threading.Thread(target=_runner, daemon=True)
+                _th.start()
+                _th.join(max(0, attempt_end - signals.time.monotonic()))
+                if 'e' in _box:
+                    raise _box['e']
+                decision = _box.get('v')
+                if decision is None:
+                    raise TimeoutError('preselect judgment timed out')
+            if signals.time.monotonic() >= attempt_end:
+                return
+            profile = decision.suggested_profile
+            fresh = catalog()
+            if (decision.outcome == 'selected' and profile != profiles.default
+                    and profiles.accept(profile, fresh) and not caller_selected()):
                 kw = data.get('kwargs')
                 if not isinstance(kw, dict):
                     kw = {}
@@ -106,6 +156,17 @@ class JevPreselectProfile(Extension):
                     ov = {}
                     kw['override_settings'] = ov
                 ov['agent_profile'] = profile
+                from usr.plugins.jev_router.helpers import dynamic_switch as ds
+                mid = body.get('message_id')
+                if isinstance(mid, str) and mid:
+                    delivery = ('message_id', mid, 'message_id_replay')
+                else:
+                    digest = hashlib.sha256(
+                        message.encode('utf-8', 'replace')).hexdigest()[:16]
+                    delivery = ('context_text_fallback', digest,
+                                'best_effort_context_text')
+                ds.stage_pending_selection(data, 'preselected', profile,
+                                           delivery, fresh)
                 _dbg('pre-selected agent_profile=' + profile)
         except Exception:
             _dbg('ERROR ' + traceback.format_exc()[:300])

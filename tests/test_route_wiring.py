@@ -17,10 +17,11 @@ EXT_PATH = Path(__file__).resolve().parents[1] / 'extensions/python/chat_model_c
 
 
 def _load_ext(fingerprint, sync_calls):
-    fake_messages = types.ModuleType('usr.plugins.jev_router.helpers.messages')
-    fake_messages.last_human_text = lambda msgs: msgs
-    fake_messages.extract_user_text = lambda raw: 'please route this'
-    fake_messages.has_image_parts = lambda msgs: False
+    spec = importlib.util.spec_from_file_location(
+        'usr.plugins.jev_router.helpers.messages',
+        Path(__file__).resolve().parents[1] / 'helpers/messages.py')
+    fake_messages = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fake_messages)
 
     fake_mentions = types.ModuleType('usr.plugins.jev_router.helpers.mentions')
     fake_mentions.parse = lambda text, providers: SimpleNamespace(
@@ -29,6 +30,11 @@ def _load_ext(fingerprint, sync_calls):
     fake_mentions.remember = lambda *a, **k: None
 
     fake_pool = types.ModuleType('usr.plugins.jev_router.helpers.pool')
+    pool_spec = importlib.util.spec_from_file_location(
+        'jev_test_pool', Path(__file__).resolve().parents[1] / 'helpers/pool.py')
+    pool = importlib.util.module_from_spec(pool_spec)
+    pool_spec.loader.exec_module(pool)
+    fake_pool._reply_limit = pool._reply_limit
     fake_pool.pool_fingerprint = lambda entries: fingerprint
 
     def _sync(policy_path, pool, state_path=None):
@@ -51,6 +57,9 @@ def _load_ext(fingerprint, sync_calls):
             fallback=False, advice=None)
 
     fake_router.route = fake_route
+    # These unit tests isolate instrumentation; b1_loop exercises real authorization.
+    fake_router.live_revision = lambda entries, path: ('fixed', False)
+    fake_router.authorized_result = lambda *args: True
 
     for name, mod in [
         ('usr.plugins.jev_router.helpers.messages', fake_messages),
@@ -119,32 +128,19 @@ def _make_ext(ext_mod, cfg):
 
 def _run(ext):
     call_data = {'model': 'ORIGINAL',
-                 'messages': [{'role': 'user', 'content': 'hi'}]}
+                 'messages': [{'role': 'user', 'id': 'fixture-delivery', 'content': 'hi'}]}
     asyncio.run(ext.execute(call_data=call_data))
     return call_data
 
 
-def test_sync_runs_on_every_call():
-    # no fingerprint guard: hand-edited band orders must heal on the next
-    # chat-model call even when the pool itself is unchanged
-    sync_calls = []
-    ext_mod = _load_ext('fp1', sync_calls)
-    ext = _make_ext(ext_mod, {'enabled': True, 'jev_api_key': 'k'})
-    _run(ext)
-    _run(ext)  # same fingerprint -> sync still attempted every call
-    assert len(sync_calls) == 2, 'sync must run on every routed call'
-    assert sync_calls[0][1] == ['P'], 'sync receives chat preset names'
-
-
-def test_fingerprint_change_still_syncs_cleanly():
-    sync_calls = []
-    ext_mod = _load_ext('fp1', sync_calls)
-    ext = _make_ext(ext_mod, {'enabled': True, 'jev_api_key': 'k'})
-    _run(ext)
-    fp_mod = sys.modules['usr.plugins.jev_router.helpers.pool']
-    fp_mod.pool_fingerprint = lambda entries: 'fp2'
-    _run(ext)
-    assert len(sync_calls) == 2, 'pool change path still synrollcs'
+def test_dispatch_never_runs_maintenance():
+    calls = []
+    mod = _load_ext('fp1', calls)
+    ext = _make_ext(mod, {'enabled': True, 'jev_api_key': 'k'})
+    for fp in ('fp1', 'fp1', 'fp2'):
+        sys.modules['usr.plugins.jev_router.helpers.pool'].pool_fingerprint = lambda entries: fp
+        assert _run(ext)['model'] == 'FAKE_MODEL'
+        assert not calls
 
 
 def test_sync_failure_never_breaks_routing():
@@ -202,49 +198,27 @@ def test_extension_defaults_profile_when_missing():
 
 # --- FIX F1 (review fan-out): route advice must reach the LLM context ---
 
-def test_route_advice_appended_as_system_message():
-    # Stub the framework boundary (python.helpers.message is not importable
-    # outside the live framework); save/restore so nothing leaks.
-    saved = {k: sys.modules[k] for k in list(sys.modules)
-             if k == 'python' or k.startswith('python.')}
-    for k in saved:
-        del sys.modules[k]
-    try:
-        py = types.ModuleType('python')
-        py.__path__ = []
-        ph = types.ModuleType('python.helpers')
-        ph.__path__ = []
-        msg = types.ModuleType('python.helpers.message')
+def test_route_advice_appended_as_system_message(monkeypatch):
+    import helpers
+    from langchain_core.messages import SystemMessage
+    ext_mod = _load_ext('fp1', [])
+    row = SimpleNamespace(name='developer', description='Code', enabled=True)
+    monkeypatch.setattr(helpers, 'projects', SimpleNamespace(get_context_project_name=lambda ctx: None), raising=False)
+    monkeypatch.setattr(helpers, 'settings', SimpleNamespace(get_settings=lambda: {}), raising=False)
+    monkeypatch.setattr(helpers, 'subagents', SimpleNamespace(get_agents_list=lambda project_name: [row]), raising=False)
 
-        class SystemMessage:
-            def __init__(self, content='', **kw):
-                self.content = content
+    async def fake_route_advise(**kwargs):
+        assert kwargs['delegation_catalog'].match('coding') == 'developer'
+        return SimpleNamespace(model='FAKE_MODEL', reason='r', fallback=False,
+                               advice='ROUTER: test. JEVDIALOG {"profile": "developer"}')
 
-        msg.SystemMessage = SystemMessage
-        sys.modules['python'] = py
-        sys.modules['python.helpers'] = ph
-        sys.modules['python.helpers.message'] = msg
-
-        sync_calls = []
-        ext_mod = _load_ext('fp1', sync_calls)
-
-        async def fake_route_advise(**kwargs):
-            return SimpleNamespace(
-                model='FAKE_MODEL', reason='r', fallback=False,
-                advice='ROUTER: test. JEVDIALOG {"profile": "developer"}')
-
-        sys.modules['usr.plugins.jev_router.helpers.router'].route = fake_route_advise
-        ext = _make_ext(ext_mod, {'enabled': True, 'jev_api_key': 'k'})
-        call_data = _run(ext)
-        sys_msgs = [m for m in call_data['messages']
-                    if isinstance(m, SystemMessage)]
-        assert sys_msgs, 'advice must be injected as a SystemMessage'
-        assert 'JEVDIALOG' in str(sys_msgs[0].content)
-    finally:
-        for k in [k for k in sys.modules
-                  if k == 'python' or k.startswith('python.')]:
-            del sys.modules[k]
-        sys.modules.update(saved)
+    sys.modules['usr.plugins.jev_router.helpers.router'].route = fake_route_advise
+    ext = _make_ext(ext_mod, {'enabled': True, 'jev_api_key': 'k',
+                              'profile_capabilities': {'developer': ['coding']}})
+    call_data = _run(ext)
+    sys_msgs = [m for m in call_data['messages'] if isinstance(m, SystemMessage)]
+    assert len(sys_msgs) == 1, 'advice must be injected as a SystemMessage'
+    assert 'JEVDIALOG' in sys_msgs[0].content
 
 
 def test_route_advice_none_appends_nothing():
@@ -279,7 +253,7 @@ class _EffortModel:
 def _effort_entry(provider='a0_venice', name='m'):
     return SimpleNamespace(
         preset_name='P', role='chat', provider=provider, model=name,
-        api_base='', ctx_length=0, vision=False)
+        api_base='', ctx_length=8192, vision=False)
 
 
 def _supported(p, m, **kwargs):
@@ -330,7 +304,7 @@ def _transport_requests(model, mode):
     litellm_transport = _load_framework_transport()
     transport = litellm_transport.LiteLLMTransport(
         model=model.model_name,
-        messages=[{'role': 'user', 'content': 'fixture only'}],
+        messages=[{'role': 'user', 'id': 'fixture-delivery', 'content': 'fixture only'}],
         kwargs={**model.kwargs, 'a0_api_mode': mode})
     return (transport._chat_request(stream=False)
             if mode == 'chat_completions'
@@ -420,12 +394,12 @@ def test_fallback_and_skipped_route_preserve_framework_effort(monkeypatch):
                                fallback=True, advice=None, intended_preset=None)
 
     sys.modules['usr.plugins.jev_router.helpers.router'].route = shadow
-    data = {'model': kept, 'messages': [{'role': 'user', 'content': 'hi'}]}
+    data = {'model': kept, 'messages': [{'role': 'user', 'id': 'fixture-delivery', 'content': 'hi'}]}
     asyncio.run(ext.execute(call_data=data))
     assert data['model'] is kept and kept.kwargs == before
 
     ext_mod._plugin_cfg = lambda agent: {'enabled': False, 'jev_api_key': 'test-only'}
-    skipped = {'model': kept, 'messages': [{'role': 'user', 'content': 'hi'}]}
+    skipped = {'model': kept, 'messages': [{'role': 'user', 'id': 'fixture-delivery', 'content': 'hi'}]}
     asyncio.run(ext.execute(call_data=skipped))
     assert skipped['model'] is kept and kept.kwargs == before
 
@@ -549,7 +523,7 @@ def _retained_case(monkeypatch, result_kwargs):
 def test_retained_requests_keep_framework_effort(monkeypatch, kind, result):
     """Review item 3: real captures over a retained model, both builders."""
     ext_mod, ext, kept = _retained_case(monkeypatch, result)
-    data = {'model': kept, 'messages': [{'role': 'user', 'content': 'hi'}]}
+    data = {'model': kept, 'messages': [{'role': 'user', 'id': 'fixture-delivery', 'content': 'hi'}]}
     asyncio.run(ext.execute(call_data=data))
     assert data['model'] is kept, 'retained model must survive untouched'
     assert kept.model_name == 'kept/actual'
@@ -578,7 +552,7 @@ def test_retained_outcome_reports_effort_source(monkeypatch, kind, result):
     seen = {}
     debug = []
     ext_mod, ext, kept = _retained_case(monkeypatch, result)
-    monkeypatch.setattr(ext_mod, '_dbg', debug.append)
+    monkeypatch.setattr(ext_mod, '_dbg', lambda m: debug.append(m() if callable(m) else m))
 
     def kept_instrument(ext_, model, fallback_from_preset=None):
         seen['called'] = True
@@ -586,7 +560,7 @@ def test_retained_outcome_reports_effort_source(monkeypatch, kind, result):
         seen['fallback_from_preset'] = fallback_from_preset
 
     ext_mod._instrument_kept_model = kept_instrument
-    data = {'model': kept, 'messages': [{'role': 'user', 'content': 'hi'}]}
+    data = {'model': kept, 'messages': [{'role': 'user', 'id': 'fixture-delivery', 'content': 'hi'}]}
     asyncio.run(ext.execute(call_data=data))
     assert seen.get('called') is True
     assert seen.get('model') is kept
@@ -760,7 +734,7 @@ def test_real_fastpath_cache_keeps_selected_factory_inputs(monkeypatch, tmp_path
     ext_mod._instrument = lambda _, model, actual, **kw: selections.append(actual.preset_name)
 
     def run():
-        turn = {'model': 'ORIGINAL', 'messages': [SimpleNamespace(type='human', content='hi')]}
+        turn = {'model': 'ORIGINAL', 'messages': [SimpleNamespace(type='human', id='turn', content='hi')]}
         asyncio.run(ext.execute(call_data=turn))
         return turn['model']
 
@@ -799,7 +773,7 @@ def test_routed_effort_observation_on_fresh_and_cache_hit(
         monkeypatch, model_kwargs=kwargs, preset_kwargs=kwargs,
         override=override)
     debug = []
-    monkeypatch.setattr(ext_mod, '_dbg', debug.append)
+    monkeypatch.setattr(ext_mod, '_dbg', lambda m: debug.append(m() if callable(m) else m))
 
     first = _run(ext)['model']
     second = _run(ext)['model']
@@ -829,7 +803,7 @@ def test_routed_effort_observation_reports_cleared(monkeypatch):
         preset_kwargs={}, capability=_unknown,
         override={'model': 'a0_venice/m', 'effort': 'medium'})
     debug = []
-    monkeypatch.setattr(ext_mod, '_dbg', debug.append)
+    monkeypatch.setattr(ext_mod, '_dbg', lambda m: debug.append(m() if callable(m) else m))
 
     model = _run(ext)['model']
     assert 'reasoning_effort' not in model.kwargs
@@ -946,7 +920,7 @@ def test_failed_judgment_not_cached(monkeypatch):
     sys.modules['usr.plugins.jev_router.helpers.router'].route = fake_route_fail
     ext = _make_ext(ext_mod, {'enabled': True, 'jev_api_key': 'k'})
     call_data = _run(ext)
-    assert call_data['model'] == 'ORIGINAL', 'failed judgment must keep framework model'
+    assert isinstance(call_data['model'], ext_mod._BlockedTurn)
     assert len(ext_mod.DECISION_CACHE) == 0, 'failed judgments must not be cached'
 
 def test_cache_hit_skips_jev_query_but_preserves_instrumentation(monkeypatch):
@@ -971,8 +945,8 @@ def test_cache_invalidated_by_policy_revision(monkeypatch, tmp_path):
 
     ext_mod = _load_ext('fixed-pool', [])
     ext = _make_ext(ext_mod, {'enabled': True})
-    entries = [PoolEntry('First', 'chat', 'venice', 'first'),
-               PoolEntry('Second', 'chat', 'openrouter', 'second')]
+    entries = [PoolEntry('First', 'chat', 'venice', 'first', ctx_length=8192),
+               PoolEntry('Second', 'chat', 'openrouter', 'second', ctx_length=8192)]
     ext_mod.PLUGIN_ROOT = tmp_path
     ext_mod._pool_entries = lambda: entries
     ext_mod._make_model_factory = lambda _: lambda entry: entry.preset_name
@@ -990,7 +964,7 @@ def test_cache_invalidated_by_policy_revision(monkeypatch, tmp_path):
     monkeypatch.setattr(plugin_helpers, 'router', wrapper)
 
     def run():
-        turn = {'model': 'ORIGINAL', 'messages': [SimpleNamespace(type='human', content='hi')]}
+        turn = {'model': 'ORIGINAL', 'messages': [SimpleNamespace(type='human', id='turn', content='hi')]}
         asyncio.run(ext.execute(call_data=turn))
         return turn['model']
 
@@ -1054,3 +1028,27 @@ def test_model_factory_missing_or_malformed_limits_are_safe(monkeypatch):
     assert captured['rl_requests'] == 0
     assert captured['rl_input'] == 0
     assert captured['rl_output'] == 0
+
+
+def test_delivery_and_attachment_cache_isolation():
+    mod = _load_ext('fp', [])
+    ext = _make_ext(mod, {'enabled': True, 'jev_api_key': 'k'})
+    seen = []
+
+    async def capture(**kwargs):
+        seen.append((kwargs['message'], kwargs['attachments']))
+        return SimpleNamespace(model='FAKE_MODEL', reason='ok', fallback=False, advice=None)
+
+    sys.modules['usr.plugins.jev_router.helpers.router'].route = capture
+    for mid, image in [('a', ''), ('a', ''), ('b', ''), ('b', 'x'), ('b', 'y'), ('', ''), ('', '')]:
+        content = [{'type': 'image_url', 'image_url': {'url': image}}] if image else 'same'
+        data = {'messages': [SimpleNamespace(type='human', id=mid, content=content)], 'model': 'original'}
+        asyncio.run(ext.execute(call_data=data))
+    assert seen == [('same', []), ('same', []), ('', ['image']), ('', ['image']), ('same', []), ('same', [])]
+
+def test_missing_revision_cannot_authorize(monkeypatch):
+    mod = _load_ext('legacy', [])
+    router = sys.modules['usr.plugins.jev_router.helpers.router']
+    monkeypatch.delattr(router, 'live_revision', raising=False)
+    ext = _make_ext(mod, {'enabled': True, 'jev_api_key': 'k'})
+    assert isinstance(_run(ext)['model'], mod._BlockedTurn)

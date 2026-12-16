@@ -33,6 +33,12 @@ def test_attachments_force_full_routing():
     assert fastpath.is_trivial('hey', attachments=['a.png']) is False
 
 
+def test_route_advice_uses_plain_local_not_pending_dict():
+    source = (PLUGIN_ROOT / 'extensions/python/chat_model_call_before/_10_jev_route.py').read_text()
+    assert 'advice_pending' not in source
+    assert 'advice_text = getattr(result, ' in source
+
+
 def test_under_50ms():
     start = time.monotonic()
     for i in range(200):

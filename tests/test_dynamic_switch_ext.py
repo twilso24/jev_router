@@ -65,9 +65,10 @@ def _install_stubs():
 
     fake_subagents = types.ModuleType('helpers.subagents')
     fake_subagents.get_agents_list = lambda project_name=None: [
-        SimpleNamespace(name=n) for n in ('default', 'developer', 'researcher', 'hacker', 'agent0')]
+        SimpleNamespace(name=n, enabled=True, description=n) for n in ('default', 'developer', 'researcher', 'hacker', 'agent0')]
     sys.modules['helpers.subagents'] = fake_subagents
 
+    sys.modules['helpers.projects'] = SimpleNamespace(get_context_project_name=lambda ctx: 'maps')
     fake_init = types.ModuleType('initialize')
     def fake_initialize_agent(override_settings=None):
         calls['initialize'].append(dict(override_settings or {}))
@@ -86,12 +87,12 @@ def _install_stubs():
 
     fake_sdk = types.ModuleType('typesafe_sdk')
     fake_sdk.AsyncTypeSafeClient = lambda **kw: object()
-    sys.modules['typesafe_sdk'] = fake_sdk
 
     fake_jev = types.ModuleType('usr.plugins.jev_router.helpers.jev')
     async def fake_query(client, msg_state, questions, model, **kw):
         calls['query'] += 1
-        return {'answers': {'task_class': {'choice': 'coding', 'confidence': 0.9}},
+        calls['offer'] = msg_state
+        return {'answers': {'profile': {'choice': calls.get('target', 'developer'), 'confidence': 0.9}, 'task_class': {'choice': 'coding', 'confidence': 0.9}},
                 'model': 'jev-latest', 'usage': {}}
     fake_jev.query = fake_query
     fake_jev.resolve_api_key = lambda cfg, env=None: str((cfg or {}).get('jev_api_key') or '')
@@ -424,7 +425,7 @@ def test_dynamic_decision_record_observes_switch_once():
     calls = _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, ext = _make(mod)
     from usr.plugins.jev_router.helpers import dynamic_switch as ds
     state = ds.record_match(ds.new_state(), 'coding', 'developer', 0.9)
@@ -458,7 +459,7 @@ def test_dynamic_retained_records_streak_once_without_switch_claim():
     _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, ext = _make(mod)
     from usr.plugins.jev_router.helpers import dynamic_switch as ds
     ctx.set_data('jev_dynamic_switch_state', ds.new_state())
@@ -480,7 +481,7 @@ def test_dynamic_init_failure_records_failed_and_saves_streak_once():
     _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, ext = _make(mod)
     from usr.plugins.jev_router.helpers import dynamic_switch as ds
     state = ds.record_match(ds.new_state(), 'coding', 'developer', 0.9)
@@ -508,7 +509,7 @@ def test_dynamic_query_error_records_failed_without_streak_advance():
     sys.modules['usr.plugins.jev_router.helpers.jev'].query = fail
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, ext = _make(mod)
     from usr.plugins.jev_router.helpers import dynamic_switch as ds
     original = ds.new_state()
@@ -536,7 +537,7 @@ def test_dynamic_manual_lock_and_disabled_gate_emit_noop():
             lambda name, agent=None, _cfg=cfg, **kw: dict(_cfg) if name == 'jev_router' else {})
         mod = _load()
         msgs = []
-        mod._dbg = msgs.append
+        mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
         agent, ctx, ext = _make(mod, profile=profile)
         from usr.plugins.jev_router.helpers import dynamic_switch as ds
         value = ds.new_state()
@@ -558,7 +559,7 @@ def test_dynamic_no_id_fallback_is_explicitly_best_effort():
     _install_stubs()
     mod = _load()
     msgs = []
-    mod._dbg = msgs.append
+    mod._dbg = lambda m: msgs.append(m() if callable(m) else m)
     agent, ctx, ext = _make(mod)
     from usr.plugins.jev_router.helpers import dynamic_switch as ds
     ctx.set_data('jev_dynamic_switch_state', ds.new_state())
@@ -585,7 +586,7 @@ def test_nonqualifying_judgment_breaks_pending_switch(monkeypatch):
 
     async def query(*args, **kwargs):
         choice, confidence = next(judgments)
-        return {'answers': {'task_class': {'choice': choice, 'confidence': confidence}}}
+        return {'answers': {'profile': {'choice': calls.get('target', 'developer'), 'confidence': 0.9}, 'task_class': {'choice': choice, 'confidence': confidence}}}
 
     monkeypatch.setattr(jev, 'query', query)
     _run(ext, 'Refactor the application configuration module')
@@ -601,3 +602,120 @@ def test_nonqualifying_judgment_breaks_pending_switch(monkeypatch):
     _run(ext, 'Add integration coverage for the updated parser')
     assert ctx.agent0.config.profile == 'developer'
     assert len(calls['initialize']) == 1
+
+
+def test_dynamic_distinct_specialists_restart_streak():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    registry = sys.modules['helpers.subagents']
+    rows = registry.get_agents_list() + [SimpleNamespace(name='atlas', enabled=True, description='GIS code')]
+    registry.get_agents_list = lambda project_name=None: rows if project_name == 'maps' else []
+    key = 'jev_dynamic_switch_state'
+    ctx.set_data(key, _streak_state(mod))
+    calls['target'] = 'atlas'
+    _run(ext, 'Develop a coastal mapping application')
+    assert ctx.get_data(key)['profile'] == 'atlas'
+    assert ctx.get_data(key)['streak'] == 1 and not calls['initialize']
+    assert any(e['description'] == 'GIS code' for e in calls['offer']['profiles'])
+    _run(ext, 'Add terrain layers to my mapping application')
+    assert agent.config.profile == 'atlas'
+
+
+def test_restored_manual_default_stays_locked():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    ctx.set_data('jev_dynamic_switch_state', _streak_state(mod))
+    ctx.set_data('jev_profile_selection', dict(origin='manual', profile='agent0'))
+    _run(ext)
+    assert not calls['query'] and agent.config.profile == 'agent0'
+
+
+def test_preselection_allows_later_switch():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod, profile='researcher')
+    ctx.set_data('jev_dynamic_switch_state', _streak_state(mod))
+    ctx.set_data('jev_profile_selection', dict(origin='preselected', profile='researcher',
+                                              delivery='previous', revision='a' * 64))
+    _run(ext)
+    assert agent.config.profile == 'developer'
+    assert ctx.get_data('jev_profile_selection')['origin'] == 'dynamic'
+
+
+def test_preselected_delivery_cannot_advance_switch_after_restore():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod, profile='researcher')
+    ctx.set_data('jev_dynamic_switch_state', _streak_state(mod))
+    ctx.set_data('jev_profile_selection', dict(origin='preselected', profile='researcher',
+                 delivery_source='message_id', delivery='first', revision='a' * 64))
+    asyncio.run(ext.execute(agent=agent, data={'message':'refactor this module now', 'message_id':'first'}))
+    assert not calls['query'] and not calls['initialize']
+    assert ctx.get_data('jev_dynamic_switch_state')['streak'] == 1
+
+
+def test_manual_change_after_auto_selection_records_manual_and_clears_streak():
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod, profile='researcher')
+    ctx.set_data('jev_dynamic_switch_state', _streak_state(mod))
+    ctx.set_data('jev_profile_selection', dict(origin='preselected', profile='developer',
+                 delivery='first', delivery_source='message_id', revision='a' * 64))
+    _run(ext)
+    assert not calls['query'] and not calls['initialize']
+    assert agent.config.profile == 'researcher'
+    sel = ctx.get_data('jev_profile_selection')
+    assert sel['origin'] == 'manual' and sel['profile'] == 'researcher', sel
+    st = ctx.get_data('jev_dynamic_switch_state')
+    assert st is not None and st['streak'] == 0 and st['task_class'] is None, st
+    assert calls['saved'] >= 1
+    _run(ext)
+    assert not calls['query'] and agent.config.profile == 'researcher'
+
+
+def test_restored_http_delivery():
+    from flask import Flask
+    app = Flask(__name__)
+    calls = _install_stubs()
+    mod = _load()
+    agent, ctx, ext = _make(mod)
+    text = 'Refactor this module please'
+    ctx.log.logs = [SimpleNamespace(type='user', id='first', content=text)]
+    ctx.set_data(mod._STATE_KEY, _streak_state(mod, streak=1))
+    for mid, expected in [('first', 0), ('second', 1)]:
+        body = dict(text=text, context=ctx.id, message_id=mid)
+        with app.test_request_context('/api/message', method='POST', json=body):
+            asyncio.run(ext.execute(data=dict(message=text, attachment_paths=[])))
+        assert calls['query'] == expected
+    assert agent.config.profile == 'developer'
+
+
+def test_independent_hook_matrix():
+    from itertools import product
+    from usr.plugins.jev_router.helpers import gate, profile_catalog
+    from usr.plugins.jev_router.helpers.signals import Signals
+
+    catalog = profile_catalog.snapshot(
+        [SimpleNamespace(name='atlas', enabled=True, description='Code')],
+        scope=None, default=None, capabilities={'atlas': ['coding']})
+    signal = Signals(task_class='coding', task_class_confidence=.9,
+                     complexity=1.5, vision_needed=.05, delegate_worthy=.95)
+    for mode, enabled, manual in product(('auto', 'advise'), (True, False), (True, False)):
+        calls = _install_stubs()
+        cfg = dict(CFG, delegation_mode=mode, delegation_auto_execute=True,
+                   switch_policy_version=1, dynamic_switch_enabled=enabled)
+        sys.modules['helpers.plugins'].get_plugin_config = lambda *a, **kw: dict(cfg)
+        mod = _load()
+        agent, ctx, ext = _make(mod)
+        ctx.set_data(mod._STATE_KEY, _streak_state(mod))
+        origin = 'manual' if manual else 'preselected'
+        ctx.set_data('jev_profile_selection', dict(origin=origin, profile='agent0', delivery='previous', revision='a' * 64))
+        verdict = gate.evaluate(signal, cfg, catalog=catalog)
+        assert verdict.profile == 'atlas' and verdict.auto_exec == (mode == 'auto')
+        _run(ext)
+        switch = enabled and not manual
+        assert calls['query'] == int(switch), (mode, enabled, manual)
+        assert agent.config.profile == ('developer' if switch else 'agent0')
+        assert ctx.get_data('jev_profile_selection')['origin'] == ('dynamic' if switch else origin)

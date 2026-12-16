@@ -132,16 +132,7 @@ class RoutingPresets(ApiHandler):
             try:
                 presets_editor.save_presets(self.presets_path, new_list)
                 
-                # Trigger auto-wire sync
-                try:
-                    auto_wire.sync_band_orders(
-                        Path('/a0/usr/plugins/jev_router/routing-policy.yaml'),
-                        [str(p.get('name') or '').strip() for p in new_list if isinstance(p, dict) and p.get('name')],
-                        Path('/a0/usr/plugins/jev_router/wire-state.json')
-                    )
-                except Exception:
-                    pass  # auto-wire is best-effort
-                
+                self._maintain(auto_wire)
                 return {'ok': True}
             except Exception as e:
                 return {'ok': False, 'error': f'write failed: {e}'}
@@ -188,6 +179,14 @@ class RoutingPresets(ApiHandler):
 
             try:
                 presets_editor.save_presets(self.presets_path, updated)
+                self._maintain(auto_wire)
                 return {'ok': True, 'name': name, 'description': description}
             except Exception as exc:
                 return {'ok': False, 'error': f'write failed: {exc}'}
+
+    def _maintain(self, auto_wire):
+        root = Path(__file__).resolve().parents[1]
+        if self.presets_path != PRESETS_PATH:
+            root = self.presets_path.parent
+        auto_wire.sync_band_orders(root / 'routing-policy.yaml', [],
+                                   root / 'wire-state.json', catalog_path=self.presets_path)

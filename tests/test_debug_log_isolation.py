@@ -1,17 +1,10 @@
-"""Debug-log path isolation: test runs must not write the live debug log.
-
-Every module that logs to /a0/tmp/jev_router_debug.log must honor the
-JEV_ROUTER_DEBUG_LOG environment variable, so pytest can be redirected to a
-throwaway path. Run: cd /a0 && /opt/venv-a0/bin/python <this file>
-"""
+"""F7: centralized debug logging is opt-in, lazy, bounded and isolated."""
 import importlib.util
 import os
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if '/a0' not in sys.path:
-    sys.path.insert(0, '/a0')
+
 
 def _load(name, rel):
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
@@ -19,62 +12,93 @@ def _load(name, rel):
     spec.loader.exec_module(mod)
     return mod
 
-def _with_env(value):
-    old = os.environ.get('JEV_ROUTER_DEBUG_LOG')
-    if value is None:
-        os.environ.pop('JEV_ROUTER_DEBUG_LOG', None)
-    else:
-        os.environ['JEV_ROUTER_DEBUG_LOG'] = value
-    return old
 
-def _restore(old):
-    if old is None:
-        os.environ.pop('JEV_ROUTER_DEBUG_LOG', None)
-    else:
-        os.environ['JEV_ROUTER_DEBUG_LOG'] = old
+def _env(monkeypatch, tmp_path, enabled=False):
+    path = tmp_path / "debug.log"
+    monkeypatch.setenv("JEV_ROUTER_DEBUG_LOG", str(path))
+    monkeypatch.setenv("JEV_ROUTER_DEBUG", "1" if enabled else "0")
+    monkeypatch.delenv("JEV_ROUTER_DEBUG_LEVEL", raising=False)
+    return path
 
 
-def test_preselect_debug_log_honors_env():
-    old = _with_env('/tmp/jev_test_debug.log')
-    try:
-        mod = _load('preselect_env_test', 'helpers/preselect.py')
-        assert str(mod.DEBUG_LOG) == '/tmp/jev_test_debug.log'
-    finally:
-        _restore(old)
+def test_debug_path_honors_env(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path)
+    mod = _load("f7_preselect_path", "helpers/preselect.py")
+    assert str(mod.DEBUG_LOG) == str(path)
 
 
-def test_preselect_debug_log_defaults_live_path():
-    old = _with_env(None)
-    try:
-        mod = _load('preselect_default_test', 'helpers/preselect.py')
-        assert str(mod.DEBUG_LOG) == '/a0/tmp/jev_router_debug.log'
-    finally:
-        _restore(old)
+def test_disabled_helpers_do_not_write_or_build_payloads(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path)
+    calls = []
+    for name, rel in (
+        ("preselect", "helpers/preselect.py"),
+        ("signals", "helpers/signals.py"),
+        ("jev", "helpers/jev.py"),
+    ):
+        mod = _load("f7_disabled_" + name, rel)
+        def forbidden():
+            calls.append(name)
+            raise AssertionError("disabled logging built a payload")
+        mod._dbg(forbidden)
+        mod._dbg("ordinary debug write")
+    assert not calls and not path.exists()
 
 
-def test_all_logging_modules_honor_env():
-    old = _with_env('/tmp/jev_test_debug.log')
-    try:
-        for name, rel in (
-            ('preselect_all', 'helpers/preselect.py'),
-            ('jev_all', 'helpers/jev.py'),
-            ('signals_all', 'helpers/signals.py'),
-        ):
-            mod = _load(name, rel)
-            assert str(mod.DEBUG_LOG) == '/tmp/jev_test_debug.log', rel
-    finally:
-        _restore(old)
+def test_route_import_has_no_debug_write(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path)
+    mod = _load(
+        "f7_route_import",
+        "extensions/python/chat_model_call_before/_10_jev_route.py",
+    )
+    mod._dbg("still disabled")
+    assert not path.exists()
 
 
-if __name__ == '__main__':
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f'PASS {t.__name__}')
-        except Exception as exc:
-            failed += 1
-            print(f'FAIL {t.__name__}: {type(exc).__name__}: {exc}')
-    print(f'--- {len(tests) - failed}/{len(tests)} passed')
-    sys.exit(1 if failed else 0)
+def test_enabled_logger_redacts_and_rotates(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path, enabled=True)
+    monkeypatch.setenv("JEV_ROUTER_DEBUG_MAX_BYTES", "512")
+    log = _load("f7_logger_rotate", "helpers/router_logging.py")
+    secret = "sk-test-0123456789abcdef0123456789abcdef"
+    log.debug(
+        "test",
+        lambda: "Authorization: Bearer " + secret + " api_key=" + secret,
+    )
+    first = path.read_text()
+    assert secret not in first and first.count('[redacted]') == 2
+    for index in range(12):
+        log.debug("test", lambda index=index: "marker-%02d %s" % (index, "x" * 100))
+    files = sorted(tmp_path.glob("debug.log*"))
+    assert len(files) == 2
+    assert all(item.stat().st_size <= 512 for item in files)
+    content = "".join(item.read_text() for item in files)
+    assert secret not in content
+    assert "marker-" in content
+    assert "marker-11" in content and "marker-00" not in content
+
+
+def test_level_is_checked_before_payload(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path, enabled=True)
+    monkeypatch.setenv("JEV_ROUTER_DEBUG_LEVEL", "error")
+    log = _load("f7_logger_level", "helpers/router_logging.py")
+    called = []
+    log.debug("test", lambda: called.append("debug") or "debug", level="debug")
+    log.debug("test", lambda: called.append("error") or "error", level="error")
+    assert called == ["error"]
+    assert "error" in path.read_text()
+
+
+def test_unwritable_destination_and_bad_payload_never_raise(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path, enabled=True)
+    path.mkdir()
+    log = _load("f7_logger_unwritable", "helpers/router_logging.py")
+    log.debug("test", "destination is a directory")
+    log.debug("test", lambda: (_ for _ in ()).throw(RuntimeError("bad payload")))
+    assert path.is_dir()
+
+
+def test_single_record_and_quoted_fields(monkeypatch, tmp_path):
+    path = _env(monkeypatch, tmp_path, enabled=True)
+    log = _load('f7_fields', 'helpers/router_logging.py')
+    log.debug('test', 'password="private value"\nnext line')
+    assert len(path.read_text().splitlines()) == 1
+    assert 'private' not in path.read_text()

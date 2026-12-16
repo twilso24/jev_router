@@ -1,4 +1,6 @@
 # jev_router mentions: ephemeral chat-mention dials parsed per message.
+from datetime import UTC, datetime
+from . import temporal
 import re
 import time
 from dataclasses import dataclass, field
@@ -9,6 +11,8 @@ class Mentions:
     exclude: list = field(default_factory=list)   # hard provider excludes
     prefer: list = field(default_factory=list)    # soft provider boost
     free: bool = False                            # free-models dial
+    ambiguous_target: bool = False
+    clarify: bool = False
     ttl_hours: float = 0                          # 0 = this call only
 
 
@@ -36,17 +40,30 @@ def _strip_quoted(text: str) -> str:
         return text
 
 
-def _alias_map(providers) -> dict:
-    m = {}
-    for prov in providers or []:
-        name = str(prov).lower().strip()
-        if not name:
-            continue
-        m.setdefault(name, name)
-        for tok in re.split(r'[_.\-]+', name):
-            if len(tok) >= 3:
-                m.setdefault(tok, name)
-    return m
+def _alias_map(providers, registered):
+    names = set(providers or ())
+    mapping = {}
+    for name in names:
+        key = name.casefold().strip()
+        mapping[key] = name if key not in mapping else None
+    for alias, target in (registered or {}).items():
+        key = alias.casefold().strip()
+        if key:
+            mapping[key] = target if key not in mapping and target in names else None
+    return mapping
+
+
+def offered_aliases(entries, registered):
+    """Offer unambiguous aliases only, never inferred catalog fragments."""
+    if not registered:
+        return {}
+    mapping = _alias_map({e.provider for e in entries}, registered)
+    reserved = {name.casefold() for e in entries for name in (e.model, e.preset_name)}
+    return {f'alias:{name}': f'provider:{provider}'
+            for name, provider in registered.items()
+            if name and name == name.strip() and name.isprintable()
+            and name.casefold() not in reserved and provider
+            and mapping.get(name.casefold()) == provider}
 
 
 def _find(low: str, verbs: str, aliases: dict) -> list:
@@ -56,10 +73,10 @@ def _find(low: str, verbs: str, aliases: dict) -> list:
                + re.escape(alias) + r'\b')
         if re.search(pat, low):
             found.append(prov)
-    return sorted(set(found))
+    return list(dict.fromkeys(found))
 
 
-def parse(text: str, providers) -> Mentions:
+def parse(text: str, providers, *, now=None, zone=None, aliases=None) -> Mentions:
     """Parse provider mentions from one user message. Tolerant, never raises."""
     m = Mentions()
     try:
@@ -68,19 +85,29 @@ def parse(text: str, providers) -> Mentions:
         # Dials fire only on the user's own words: quoted file/comment/
         # tool content is stripped before any matching (false-positive fix).
         low = _strip_quoted(text).lower()
-        aliases = _alias_map(providers)
+        aliases = _alias_map(providers, aliases)
         m.exclude = _find(low, EXCLUDE_VERBS, aliases)
         m.prefer = [p for p in _find(low, PREFER_VERBS, aliases)
                     if p not in m.exclude]
+        if None in m.exclude or None in m.prefer:
+            return Mentions(clarify=True, ambiguous_target=True)
         if 'free models' in low or 'free model' in low:
             m.free = True
         hm = re.search(r'for\s+(\d+)\s+hours?\b', low)
         if hm:
             m.ttl_hours = float(hm.group(1))
         elif re.search(r'\btonight\b', low):
-            m.ttl_hours = 8.0
+            m.clarify = bool(m.exclude or m.prefer)
         elif re.search(r'\btoday\b', low):
-            m.ttl_hours = 12.0
+            if m.exclude or m.prefer:
+                clock = now or datetime.now(UTC)
+                try:
+                    if zone is None and now is not None and now.tzinfo is UTC:
+                        zone = 'UTC'
+                    deadline = temporal.day_end(clock, zone)
+                    m.ttl_hours = (deadline - clock.astimezone(UTC)).total_seconds() / 3600
+                except (ValueError, OverflowError):
+                    m.clarify = True
         return m
     except Exception:
         return Mentions()
@@ -114,3 +141,34 @@ def session_excludes(session_id, now=None) -> list:
     else:
         _SESSIONS.pop(str(session_id), None)
     return sorted(set(active))
+
+
+def apply_request(operations, entries, orders, *, durable=False):
+    """Resolve all directives against the same catalog before narrowing it."""
+    remaining = list(entries)
+    scopes = {'global': 0, 'conversation': 1, 'request': 2} if durable else {'request': 2}
+    boosts = []
+    for op in operations:
+        kind, _, value = op.target.partition(':')
+        if kind == 'billing':
+            return [], {}, 'clarify'
+        if op.scope not in scopes or op.effect == 'cancel':
+            return [], {}, 'clarify_scope'
+        attr = {'provider':'provider', 'model':'model', 'preset':'preset_name'}.get(kind)
+        if not attr or not value:
+            return [], {}, 'clarify_target'
+        matches = [e for e in entries if getattr(e, attr) == value]
+        if not matches or (kind == 'model' and len({e.provider for e in matches}) > 1):
+            return [], {}, 'clarify_target'
+        if op.effect in ('exclude', 'require'):
+            remaining = [e for e in remaining if (e in matches) == (op.effect == 'require')]
+        elif op.effect in ('prefer', 'avoid_soft'):
+            boosts.append((scopes[op.scope], op.effect, {e.preset_name for e in matches}))
+        else:
+            return [], {}, 'clarify_intent'
+    # Stable passes: later and narrower preferences win, retaining earlier tie-breaks.
+    ranked = dict(orders)
+    for _, effect, targets in sorted(boosts, key=lambda item: item[0]):
+        ranked = {band: sorted(names, key=targets.__contains__, reverse=effect == 'prefer')
+                  for band, names in ranked.items()}
+    return remaining, ranked, None
