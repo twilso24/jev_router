@@ -3,7 +3,7 @@ title: Jev Router
 description: Standalone TypeSafe Jev-based auto-routing for Agent Zero. Real-call
   telemetry, state-aware auto-tune, and live WebUI panel. No external plugin
   dependencies required. Optional mid-chat dynamic profile switching (opt-in).
-version: 0.9.1
+version: 0.9.2
 author: "twilso24"
 license: MIT
 always_enabled: false

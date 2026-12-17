@@ -1,11 +1,21 @@
 <html>
-<head><title>Jev Router · Routing</title><script type="module" src="/plugins/jev_router/webui/storage-store.js"></script></head>
+<head><title>Jev Router · Routing</title>
+<script type="module" src="/plugins/jev_router/webui/storage-store.js"></script>
+<script type="module" src="/plugins/jev_router/webui/key-status-store.js"></script>
+</head>
 <body>
 <div x-data>
   <template x-if="config">
     <div>
       <div class="section-title">Jev Router</div>
       <div class="section-description">Per-call model routing judged by Jev. Configure your TypeSafe access and routing behavior below.</div>
+
+      <template x-if="$store.jevKeyStatus">
+        <fieldset x-init="$store.jevKeyStatus.run()">
+          <legend>Data &amp; Status</legend>
+          <p role="status" x-text="$store.jevKeyStatus.busy ? 'Checking routing key status...' : ($store.jevKeyStatus.view?.notice || 'Status unavailable. Set jev_api_key or TYPESAFE_API_KEY, or disable the plugin.')"></p>
+        </fieldset>
+      </template>
 
       <template x-if="$store.jevStorage && !context.projectName && !context.agentProfileKey">
         <fieldset x-init="$store.jevStorage.run()" x-destroy="$store.jevStorage.cleanup()" :disabled="$store.jevStorage.busy">

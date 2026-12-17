@@ -163,11 +163,16 @@ def _plugin_cfg(agent) -> dict:
     return cfg
 
 
+def _key_state(cfg: dict) -> str:
+    """Return active|missing|never_configured; records a configured key."""
+    import os
+    from usr.plugins.jev_router.helpers import key_state as key_state_mod
+    return key_state_mod.observe_key_state(cfg or {}, os.environ)
+
+
 def _has_api_key(cfg: dict) -> bool:
     """True when a TypeSafe key is configured in settings or environment."""
-    import os
-    from usr.plugins.jev_router.helpers import jev as jev_mod
-    return bool(jev_mod.resolve_api_key(cfg or {}, os.environ))
+    return _key_state(cfg) == 'active'
 
 
 def _pool_entries():
@@ -580,6 +585,11 @@ class JevRouteChatCall(Extension):
     async def execute(self, call_data: Dict[str, Any] = None, **kwargs: Any) -> None:
         if call_data is None:
             return
+        try:
+            from usr.plugins.jev_router.helpers import hot_reload
+            hot_reload.ensure_watchdog()
+        except Exception:
+            pass
         protected = False
         _clear_context = None
         _clear_delivery = ''
@@ -587,13 +597,21 @@ class JevRouteChatCall(Extension):
         try:
             cfg = _plugin_cfg(self.agent)
             _dbg(lambda: f'cfg keys={sorted(cfg.keys())}')
-            from usr.plugins.jev_router.helpers.gate import routing_allowed_agent
+            # gate.routing_allowed owns the kill-switch; routing_decision
+            # adds the TypeSafe key-state branch on top of it.
+            from usr.plugins.jev_router.helpers.gate import (
+                routing_allowed_agent, routing_decision,
+            )
             if not routing_allowed_agent(self.agent, cfg):
                 _dbg('early return: routing disabled (global or per-chat)')
                 return  # global off OR per-chat off → no routing
+            decision = routing_decision(cfg, None, _key_state(cfg))
+            if decision == 'inactive_no_key':
+                _dbg('early return: no TypeSafe key ever configured; routing inactive')
+                return  # fresh install: chats keep the framework model
             protected = True
-            if not _has_api_key(cfg):
-                # No judgment is possible; do not authorize an unchecked model.
+            if decision == 'blocked_missing_key':
+                # A previously configured key is gone; fail closed.
                 call_data['model'] = _BlockedTurn()
                 return
 

@@ -1052,3 +1052,45 @@ def test_missing_revision_cannot_authorize(monkeypatch):
     monkeypatch.delattr(router, 'live_revision', raising=False)
     ext = _make_ext(mod, {'enabled': True, 'jev_api_key': 'k'})
     assert isinstance(_run(ext)['model'], mod._BlockedTurn)
+
+
+# --- TypeSafe key-state branches: fresh install vs removed key ---
+
+def test_fresh_install_without_key_keeps_framework_model(monkeypatch):
+    mod = _load_ext('fp-keyless', [])
+    jev_mod = sys.modules['usr.plugins.jev_router.helpers.jev']
+    monkeypatch.setattr(jev_mod, 'resolve_api_key', lambda cfg, env: '')
+    route_calls = []
+
+    async def fake_route(**kwargs):
+        route_calls.append(kwargs)
+        return SimpleNamespace(model='FAKE_MODEL', reason='r', fallback=False, advice=None)
+
+    sys.modules['usr.plugins.jev_router.helpers.router'].route = fake_route
+    ext = _make_ext(mod, {'enabled': True})
+    call_data = _run(ext)
+    assert call_data['model'] == 'ORIGINAL', (
+        'fresh install without a key must leave chats working')
+    assert route_calls == [], 'route() must not run without a key'
+
+
+def test_configured_key_removed_blocks_turn(monkeypatch):
+    mod = _load_ext('fp-keyremoved', [])
+    jev_mod = sys.modules['usr.plugins.jev_router.helpers.jev']
+    from usr.plugins.jev_router.helpers import key_state
+    # Observe an active key once, then remove it at runtime.
+    monkeypatch.setattr(jev_mod, 'resolve_api_key', lambda cfg, env: 'k')
+    assert key_state.observe_key_state({}, {}) == 'active'
+    monkeypatch.setattr(jev_mod, 'resolve_api_key', lambda cfg, env: '')
+    route_calls = []
+
+    async def fake_route(**kwargs):
+        route_calls.append(kwargs)
+        return SimpleNamespace(model='FAKE_MODEL', reason='r', fallback=False, advice=None)
+
+    sys.modules['usr.plugins.jev_router.helpers.router'].route = fake_route
+    ext = _make_ext(mod, {'enabled': True})
+    call_data = _run(ext)
+    assert isinstance(call_data['model'], mod._BlockedTurn), (
+        'a previously configured key that is now missing must fail closed')
+    assert route_calls == [], 'route() must not run with a missing key'

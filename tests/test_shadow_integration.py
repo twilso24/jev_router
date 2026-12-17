@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -19,19 +21,35 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+ns = Path(sys.argv[3])
+plugin_root = ns / 'usr' / 'plugins' / 'jev_router'
 sys.path.insert(0, '/a0')
+sys.path.insert(0, str(ns))
 from flask import Flask
 from helpers import files, login, plugins
 from helpers.api import register_api_route
-from usr.plugins.jev_router import hooks
-from usr.plugins.jev_router.helpers import shadow_worker
 
-root = Path('/opt/jev')
 tmp = Path(sys.argv[1])
 stage = sys.argv[2]
 session_id = 'shadow-integration-session'
 original_get_abs_path = files.get_abs_path
-files.get_abs_path = lambda *parts: str(tmp) if parts == ('tmp',) else original_get_abs_path(*parts)
+installed_root = Path('/a0/usr/plugins/jev_router')
+data_root = Path('/a0/usr/jev_router')
+
+def isolated_abs_path(*parts):
+    p = Path(original_get_abs_path(*parts))
+    if p == Path('/a0/tmp'):
+        return str(tmp)
+    if p == data_root or data_root in p.parents:
+        return str(tmp / 'usr' / 'jev_router' / p.relative_to(data_root))
+    try:
+        return str(plugin_root / p.relative_to(installed_root))
+    except ValueError:
+        return str(p)
+
+files.get_abs_path = isolated_abs_path
+from usr.plugins.jev_router import hooks
+from usr.plugins.jev_router.helpers import shadow_worker
 atexit.register(shadow_worker.shutdown)
 
 # Test-only authentication values. Never read or persist real credentials.
@@ -159,16 +177,31 @@ else:
 def test_shadow_installed_lifecycle(tmp_path):
     script = tmp_path / 'journey.py'
     script.write_text(textwrap.dedent(JOURNEY), encoding='utf-8')
-    config = ROOT / 'config.json'
-    original = config.read_bytes()
-    original_mode = config.stat().st_mode & 0o777
+    # The journey runs against a private copy of the checkout reached through a
+    # temporary namespace root, so config writes, SQLite history and worker
+    # state stay inside tmp_path. Neither the checkout nor the installed plugin
+    # copy supplies settings for this test.
+    ns = tmp_path / 'probe-ns'
+    plugin = ns / 'usr' / 'plugins' / 'jev_router'
+    plugin.parent.mkdir(parents=True)
+    shutil.copytree(ROOT, plugin,
+                    ignore=shutil.ignore_patterns('.git', '__pycache__', '.pytest_cache'))
+    config = plugin / 'config.json'
+    assert 'shadow_collection' not in json.loads(config.read_text())
+    checkout_config = ROOT / 'config.json'
+    checkout_before = checkout_config.read_bytes()
+    installed = Path('/a0/usr/plugins/jev_router/config.json')
+    installed_before = installed.read_bytes() if installed.is_file() else None
     data = tmp_path / 'relocated-tmp'
     data.mkdir()
 
     def run(stage):
         completed = subprocess.run(
-            [sys.executable, '-B', str(script), str(data), stage],
-            cwd='/a0', capture_output=True, text=True, timeout=30)
+            [sys.executable, '-B', str(script), str(data), stage, str(ns)],
+            cwd='/a0', capture_output=True, text=True, timeout=30,
+            env={**os.environ,
+                 'PYTHONPATH': f"{ns}:/a0:" + os.getenv('PYTHONPATH', ''),
+                 'JEV_ROUTER_DEBUG_LOG': str(tmp_path / 'journey-debug.log')})
         assert completed.returncode == 0, completed.stdout + completed.stderr
         return completed.stdout.strip()
 
@@ -183,9 +216,11 @@ def test_shadow_installed_lifecycle(tmp_path):
         run('restart-disabled')
         assert (data / 'jev_router_shadow.db').is_file()
     finally:
-        config.write_bytes(original)
-        config.chmod(original_mode)
         # A separate cleanup process prevents a failed assertion leaking a worker
         # or opt-in state into the rest of the offline suite.
-        subprocess.run([sys.executable, '-B', str(script), str(data), 'cleanup'],
+        subprocess.run([sys.executable, '-B', str(script), str(data), 'cleanup', str(ns)],
                        cwd='/a0', capture_output=True, text=True, timeout=30, check=True)
+    # Isolation proof: live settings files were never modified.
+    assert checkout_config.read_bytes() == checkout_before
+    if installed_before is not None:
+        assert installed.read_bytes() == installed_before

@@ -315,3 +315,68 @@ def test_update_and_uninstall_retire_clients(plugin_repo, monkeypatch):
     hooks.pre_update()
     hooks.uninstall()
     assert events == ['close', 'close', 'storage']
+
+
+def test_conflict_without_install_restores_config_on_next_startup(plugin_repo, monkeypatch):
+    """DirtyTreeConflictError skips install(); the next startup must recover."""
+    hooks = _load_hooks(plugin_repo / "hooks.py")
+    hooks.pre_update()
+    # update aborts: repo restored, install() never ran, live files at HEAD
+    assert "secret" not in (plugin_repo / "config.json").read_text()
+    assert (plugin_repo / ".update-backup" / "config.json").exists()
+    monkeypatch.setattr(hooks, "configure_shadow", lambda cfg: None)
+    hooks.restore_shadow()
+    assert "secret" in (plugin_repo / "config.json").read_text()
+    assert "Efficient" in (plugin_repo / "routing-policy.yaml").read_text()
+    assert not (plugin_repo / ".update-backup").exists()
+
+
+def test_pip_failure_still_restores_config(plugin_repo, monkeypatch):
+    hooks = _load_hooks(plugin_repo / "hooks.py")
+    hooks.pre_update()
+    (plugin_repo / "config.json").write_text('{"enabled": false, "upstream": 2}\n')
+    (plugin_repo / "routing-policy.yaml").write_text("band_orders: {}\n")
+
+    def failing_pip(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "pip")
+
+    monkeypatch.setattr(hooks.subprocess, "check_call", failing_pip)
+    with pytest.raises(subprocess.CalledProcessError):
+        hooks.install()
+    assert "secret" in (plugin_repo / "config.json").read_text()
+    assert "Efficient" in (plugin_repo / "routing-policy.yaml").read_text()
+    assert not (plugin_repo / ".update-backup").exists()
+
+
+def test_successful_install_cleans_backup_and_tmp_files(plugin_repo, monkeypatch):
+    hooks = _load_hooks(plugin_repo / "hooks.py")
+    monkeypatch.setattr(hooks.subprocess, "check_call", lambda *a, **k: None)
+    hooks.pre_update()
+    hooks.install()
+    assert "secret" in (plugin_repo / "config.json").read_text()
+    assert not (plugin_repo / ".update-backup").exists()
+    assert not list(plugin_repo.glob(".*.restore.tmp"))
+
+
+def test_failed_restore_keeps_backup_for_retry(plugin_repo, monkeypatch):
+    hooks = _load_hooks(plugin_repo / "hooks.py")
+    hooks.pre_update()
+    calls = {"n": 0}
+    real_copy2 = hooks.shutil.copy2
+
+    def flaky_copy2(src, dst, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:  # second snapshot restore fails
+            raise OSError("disk interrupted")
+        return real_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(hooks.shutil, "copy2", flaky_copy2)
+    with pytest.raises(OSError, match="disk interrupted"):
+        hooks.install()
+    assert (plugin_repo / ".update-backup" / "config.json").exists(), \
+        "backup must survive a failed restore"
+    monkeypatch.setattr(hooks.shutil, "copy2", real_copy2)
+    hooks.recover_pending_update()
+    assert "secret" in (plugin_repo / "config.json").read_text()
+    assert "Efficient" in (plugin_repo / "routing-policy.yaml").read_text()
+    assert not (plugin_repo / ".update-backup").exists()

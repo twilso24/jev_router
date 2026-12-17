@@ -1,4 +1,9 @@
-import asyncio, sys; sys.path.insert(0, "/a0")
+import asyncio, sys
+
+# /a0 stays AFTER the temporary namespace root (set by conftest) so
+# usr.plugins.jev_router resolves to this checkout, not the installed copy.
+if "/a0" not in sys.path:
+    sys.path.append("/a0")
 
 import pytest
 

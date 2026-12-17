@@ -14,6 +14,9 @@ No other plugins required: the plugin bundles its own Jev helper and installs th
    - Paste it into the **TypeSafe API key** field (masked input with show/hide), or
    - Leave the field blank and set `TYPESAFE_API_KEY` in Agent Zero's secrets or environment — the blank field falls back to it.
    - Need a key? Use the **Get API key** link in the settings UI or visit <https://console.typesafe.ai/>.
+   - Or simply **disable the plugin** if you do not want routing.
+
+   **Fresh install without a key:** routing stays inactive and chats use the framework model normally — nothing is blocked. The settings **Data & Status** box tells you to set `jev_api_key` or `TYPESAFE_API_KEY` to activate routing, or to disable the plugin. Once a key has been configured, removing it later (or a key that fails validation) keeps the fail-closed block instead.
 4. Done. The first routed chat message confirms it in the debug log and telemetry DB.
 
 ## Architecture

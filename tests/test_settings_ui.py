@@ -31,6 +31,19 @@ def test_plugin_yaml_enables_scope_config():
 def test_config_html_exists():
     assert (PLUGIN_ROOT / 'webui' / 'config.html').exists()
 
+
+def test_config_html_shows_key_onboarding_notice():
+    """Fresh install with no key: the UI tells the user how to activate routing."""
+    html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
+    assert 'Data &amp; Status' in html
+    assert '$store.jevKeyStatus' in html
+    assert 'jev_api_key' in html
+    assert 'TYPESAFE_API_KEY' in html
+    assert 'disable the plugin' in html
+    js = _read(PLUGIN_ROOT / 'webui' / 'key-status-store.js')
+    assert 'plugins/jev_router/routing_key_status' in js
+    assert 'Routing is inactive' in js or 'TYPESAFE_API_KEY' in js
+
 def test_config_html_binds_required_fields():
     html = _read(PLUGIN_ROOT / 'webui' / 'config.html')
     for key in ['jev_api_key', 'jev_model', 'jev_timeout', 'jev_timeout_s',

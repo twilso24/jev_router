@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from helpers.gate import routing_allowed
+from helpers.gate import routing_allowed, routing_decision
 
 
 def test_routing_allowed_truth_table():
@@ -34,6 +34,26 @@ def test_routing_allowed_bad_input_never_raises():
     # robust: non-dict chat state treated as unset
     assert routing_allowed({'enabled': True}, 'garbage') is True
     assert routing_allowed(None, None) is True
+
+
+def test_routing_decision_disabled_short_circuits_key_state():
+    # Kill-switch off dominates every key state: no routing, no block.
+    for key_state in ('active', 'missing', 'never_configured', None):
+        assert routing_decision({'enabled': False}, None, key_state) == 'disabled'
+        assert routing_decision({'enabled': True}, {'enabled': False}, key_state) == 'disabled'
+
+
+def test_routing_decision_distinguishes_never_configured_from_missing_key():
+    # Fresh install with no key: inactive, never blocks the turn.
+    assert routing_decision({'enabled': True}, None, 'never_configured') == 'inactive_no_key'
+    # A configured key that later disappears must fail closed.
+    assert routing_decision({'enabled': True}, None, 'missing') == 'blocked_missing_key'
+    # A configured key routes normally.
+    assert routing_decision({'enabled': True}, None, 'active') == 'active'
+    # Legacy callers without key state keep routing (default 'active').
+    assert routing_decision({'enabled': True}, None) == 'active'
+    # An enabled per-chat switch cannot override the missing-key block.
+    assert routing_decision({'enabled': True}, {'enabled': True}, 'missing') == 'blocked_missing_key'
 
 
 def test_hooks_use_gate_helper():

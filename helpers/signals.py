@@ -608,17 +608,22 @@ def decode_intents(questions, answers):
         value, confidence = item.get('choice'), item.get('confidence')
         if (not isinstance(value, str) or value not in question['criteria']
                 or value in ('overflow', 'unclear') or type(confidence) not in (float, int)
-                or not 0.5 < confidence <= 1):
+                or not 0.0 <= confidence <= 1):
             return None
-        values[key] = value
+        values[key] = (value, confidence)
+    count, count_conf = values['intent_count']
+    if count_conf <= 0.5:
+        return None
+    used = int(count)
     result = []
     for n in range(1, _INTENT_LIMIT + 1):
         row = [values[f'intent_{n}_{field}'] for field in ('effect', 'target', 'scope', 'time')]
-        if n > int(values['intent_count']):
-            if any(v != 'unused' for v in row):
+        if n > used:
+            # Unused placeholders only attest absence: no confidence floor.
+            if any(v != 'unused' for v, _ in row[:3]) or row[3][0] not in ('unused', 'unset'):
                 return None
-        elif 'unused' in row:
+        elif any(v == 'unused' or c <= 0.5 for v, c in row):
             return None
         else:
-            result.append(RoutingIntent(*row))
+            result.append(RoutingIntent(*(v for v, _ in row)))
     return tuple(result)

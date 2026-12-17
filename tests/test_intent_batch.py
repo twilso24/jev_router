@@ -1,6 +1,79 @@
 from usr.plugins.jev_router.helpers import fastpath, signals, jev
 
 
+def _empty_batch():
+    questions = signals.intent_questions({'provider:Orion'})
+    answers = {key: dict(type='choice', confidence=.99,
+                         choice='unset' if key.endswith('_time') else 'unused')
+               for key in questions}
+    answers['intent_count']['choice'] = '0'
+    return questions, answers
+
+
+def test_zero_intents_with_unset_times():
+    questions, answers = _empty_batch()
+    assert signals.decode_intents(questions, answers) == ()
+
+
+def test_partial_batch_with_unset_times_keeps_exclusion():
+    questions, answers = _empty_batch()
+    answers['intent_count']['choice'] = '1'
+    answers['intent_1_effect']['choice'] = 'exclude'
+    answers['intent_1_target']['choice'] = 'provider:Orion'
+    answers['intent_1_scope']['choice'] = 'request'
+    assert signals.decode_intents(questions, answers) == (
+        signals.RoutingIntent('exclude', 'provider:Orion', 'request', 'unset'),)
+    answers['intent_1_time']['choice'] = 'unused'
+    assert signals.decode_intents(questions, answers) is None
+
+
+def test_unused_slots_still_require_complete_consistent_answers():
+    questions, answers = _empty_batch()
+    for field, choice in [('effect', 'exclude'), ('target', 'provider:Orion'),
+                          ('scope', 'request'), ('time', 'day_end')]:
+        key = 'intent_3_' + field
+        bad = {**answers, key: dict(answers[key], choice=choice)}
+        assert signals.decode_intents(questions, bad) is None
+    answers['intent_3_time']['confidence'] = 1.5
+    assert signals.decode_intents(questions, answers) is None
+    del answers['intent_3_time']
+    assert signals.decode_intents(questions, answers) is None
+
+
+def test_live_typeasked_unused_slots_with_low_confidence_time_decode():
+    questions, answers = _empty_batch()
+    for n in (1, 2, 3):
+        answers[f'intent_{n}_effect'].update(choice='unused', confidence=0.82)
+        answers[f'intent_{n}_target'].update(choice='unused', confidence=0.80)
+        answers[f'intent_{n}_scope'].update(choice='unused', confidence=0.62)
+        answers[f'intent_{n}_time'].update(choice='unset', confidence=0.46)
+    assert signals.decode_intents(questions, answers) == ()
+
+
+def test_used_slot_low_confidence_still_requires_clarification():
+    questions, answers = _empty_batch()
+    answers['intent_count']['choice'] = '1'
+    answers['intent_1_effect'].update(choice='exclude', confidence=0.9)
+    answers['intent_1_target'].update(choice='provider:Orion', confidence=0.9)
+    answers['intent_1_scope'].update(choice='request', confidence=0.9)
+    answers['intent_1_time'].update(choice='unset', confidence=0.46)
+    assert signals.decode_intents(questions, answers) is None
+    answers['intent_1_time']['confidence'] = 0.7
+    assert signals.decode_intents(questions, answers) == (
+        signals.RoutingIntent('exclude', 'provider:Orion', 'request', 'unset'),)
+
+
+def test_intent_count_confidence_and_range_are_enforced():
+    questions, answers = _empty_batch()
+    answers['intent_count']['confidence'] = 0.5
+    assert signals.decode_intents(questions, answers) is None
+    answers['intent_count']['confidence'] = 0.99
+    answers['intent_3_time']['confidence'] = 'high'
+    assert signals.decode_intents(questions, answers) is None
+    answers['intent_3_time']['confidence'] = -0.1
+    assert signals.decode_intents(questions, answers) is None
+
+
 def test_short_tasks_need_judgment():
     for text in ('Traduce esto', 'Continue', 'No Orion', 'Fix', '继续'):
         assert not fastpath.is_trivial(text)

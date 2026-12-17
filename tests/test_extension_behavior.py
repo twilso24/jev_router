@@ -93,14 +93,32 @@ def _cache_keys(ext_mod):
     return set(ext_mod.DECISION_CACHE.keys())
 
 
-def test_no_key_skips_jev_and_blocks_unverified_model():
+def test_fresh_install_without_key_leaves_chat_working():
     ext_mod, state = _load_ext()
     saved = os.environ.pop('TYPESAFE_API_KEY', None)
     try:
         ext = _make_ext(ext_mod, {'enabled': True})
         call_data = _run(ext)
         assert state['calls'] == 0, 'route() must not be called without an API key'
-        assert isinstance(call_data['model'], ext_mod._BlockedTurn)
+        assert call_data['model'] == 'ORIGINAL', (
+            'fresh install without a key must keep the framework model')
+        assert not _cache_keys(ext_mod), 'no-key skip must not be cached'
+    finally:
+        if saved is not None:
+            os.environ['TYPESAFE_API_KEY'] = saved
+
+
+def test_configured_key_later_removed_still_blocks():
+    ext_mod, state = _load_ext()
+    saved = os.environ.pop('TYPESAFE_API_KEY', None)
+    from usr.plugins.jev_router.helpers import key_state
+    key_state.remember_key_configured()
+    try:
+        ext = _make_ext(ext_mod, {'enabled': True})
+        call_data = _run(ext)
+        assert state['calls'] == 0, 'route() must not be called without an API key'
+        assert isinstance(call_data['model'], ext_mod._BlockedTurn), (
+            'removed key after configuration must fail closed')
         assert not _cache_keys(ext_mod), 'no-key skip must not be cached'
     finally:
         if saved is not None:
@@ -160,13 +178,24 @@ if __name__ == '__main__':
     sys.exit(1 if failed else 0)
 
 
-def test_blocked_delivery_ends_framework_loop_without_provider():
-    # Fresh interpreter: plugin tests also import a package named helpers.
+def test_blocked_delivery_ends_framework_loop_without_provider(tmp_path):
+    # Fresh interpreter: the plugin's own `helpers` package must not shadow the
+    # framework's. Import the checkout, never the installed plugin copy, by
+    # prepending a temporary namespace root (usr/plugins/jev_router -> checkout).
     import subprocess
-    probe = EXT_PATH.parents[3] / 'tests' / 'b1_loop.py'
-    subprocess.run([sys.executable, '-B', str(probe)], cwd='/a0', check=True,
-                   env={**os.environ, 'PYTHONPATH': '/a0:' + os.getenv('PYTHONPATH', ''),
-                        'LITELLM_LOCAL_MODEL_COST_MAP': 'True'}, timeout=60)
+    root = EXT_PATH.parents[3]
+    ns = tmp_path / 'probe-ns'
+    plugin = ns / 'usr' / 'plugins' / 'jev_router'
+    plugin.parent.mkdir(parents=True)
+    plugin.symlink_to(root, target_is_directory=True)
+    probe = root / 'tests' / 'b1_loop.py'
+    subprocess.run(
+        [sys.executable, '-B', str(probe)], cwd='/a0', check=True,
+        env={**os.environ,
+             'PYTHONPATH': f"{ns}:/a0:" + os.getenv('PYTHONPATH', ''),
+             'LITELLM_LOCAL_MODEL_COST_MAP': 'True',
+             'JEV_ROUTER_DEBUG_LOG': str(tmp_path / 'probe-debug.log')},
+        timeout=60)
 
 
 def test_clarification_is_local_and_does_not_echo_policy(monkeypatch):

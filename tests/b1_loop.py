@@ -35,7 +35,8 @@ async def probe(mode, denied, root, scenario="normal"):
     ext.agent = a
     hook.PLUGIN_ROOT = root
     hook._plugin_cfg = lambda _: dict(enabled=True, jev_api_key='offline')
-    hook._has_api_key = lambda cfg: scenario != 'keyless'
+    # keyless = a previously configured key is now missing: fail closed.
+    hook._key_state = lambda cfg: 'missing' if scenario == 'keyless' else 'active'
     hook._pool_entries = lambda: [PoolEntry('Only', 'chat', 'private', 'm',
                                          ctx_length=None if scenario == 'unknown_window' else 8192)]
     def construct(entry):

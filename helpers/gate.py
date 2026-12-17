@@ -39,6 +39,37 @@ def routing_allowed(cfg: dict | None, chat_state: dict | None) -> bool:
         return False
 
 
+KEY_STATE_ACTIVE = 'active'
+KEY_STATE_MISSING = 'missing'
+KEY_STATE_NEVER = 'never_configured'
+
+
+def routing_decision(cfg: dict | None, chat_state: dict | None,
+                     key_state: str = KEY_STATE_ACTIVE) -> str:
+    """Single source of truth for routing disposition.
+
+    'disabled'            global or per-chat switch off: no routing, no block.
+    'inactive_no_key'     no TypeSafe key was ever configured: no routing,
+                          never block the turn (fresh-install onboarding).
+    'blocked_missing_key' a key was configured before but is missing now:
+                          fail closed by blocking the turn.
+    'active'              route normally.
+
+    Default key_state='active' keeps legacy kill-switch callers unchanged.
+    Never raises.
+    """
+    try:
+        if not routing_allowed(cfg, chat_state):
+            return 'disabled'
+        if key_state == KEY_STATE_NEVER:
+            return 'inactive_no_key'
+        if key_state == KEY_STATE_MISSING:
+            return 'blocked_missing_key'
+        return 'active'
+    except Exception:
+        return 'disabled'
+
+
 JEV_KILL_KEY = 'jev_router_kill'
 
 

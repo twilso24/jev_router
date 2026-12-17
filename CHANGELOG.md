@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.2] - 2026-12-16
+
+### Fixed
+- Accept complete intent batches when unused time placeholders are `unset` or have low confidence, while retaining confidence and consistency checks for intent counts and used slots.
+- Preserve live configuration across failed or interrupted plugin updates with atomic snapshots, verified restores and startup recovery.
+- Reload plugin-owned Python helpers when they change in a running Agent Zero instance without modifying framework files.
+- Keep fresh installs without a TypeSafe key inactive instead of blocking chats; removing a previously configured key remains fail-closed.
+- Isolate subprocess tests and key-state markers from the installed plugin, live configuration and live telemetry state.
+
 ## [0.9.1] - 2026-12-16
 
 ### Fixed
