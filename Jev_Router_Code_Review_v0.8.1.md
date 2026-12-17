@@ -1,8 +1,8 @@
 # Jev Router — Comprehensive Code Review
 
-**Version reviewed:** `v0.8.1` — `ea074d0`, including the working tree at review time  
-**Project:** `/a0/usr/projects/jev_router`  
-**Review type:** Source inspection, execution-path analysis, reference tracing, and regression testing  
+**Version reviewed:** `v0.8.1` — `ea074d0`, including the working tree at review time
+**Project:** `/a0/usr/projects/jev_router`
+**Review type:** Source inspection, execution-path analysis, reference tracing, and regression testing
 **Verdict:** Changes recommended before the next release
 
 Jev Router has a good architectural foundation. I would preserve the separation of classification, eligibility, routing policy, circuit breaking, telemetry, and model construction rather than rewrite the plugin.
