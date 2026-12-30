@@ -12,6 +12,7 @@
   "dynamic_switch_consecutive": 2,
   "dynamic_switch_cooldown_seconds": 30,
   "jev_timeout_s": 5.0,
+  "jev_total_budget_s": 5.0,
   "jev_api_key": "",
   "jev_model": "jev-latest",
   "jev_timeout": 30,

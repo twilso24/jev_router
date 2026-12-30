@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.3] - 2026-12-30
+
+### Fixed
+- Release the shared classification deadline when a routing call finishes, so a later model call that reuses the message ID starts with a fresh budget instead of failing as `clarify_intent`.
+- Treat task and tool parameters (for example "wait 8 seconds") as non-directives in the intent judge prompts, so plain messages are no longer blocked as unverified routing instructions.
+
 ## [0.9.2] - 2026-12-16
 
 ### Fixed

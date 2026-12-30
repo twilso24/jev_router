@@ -102,6 +102,55 @@ def test_compound_choices():
     assert decode() is None
 
 
+def test_intent_questions_distinguish_tool_durations_from_routing_directives():
+    questions = signals.intent_questions(
+        {'provider:Orion'}, ['elapsed:8:seconds'])
+    count_prompt = questions['intent_count']['instructions']
+    assert 'tool' in count_prompt and 'not routing directives' in count_prompt
+    for field in ('effect', 'target', 'scope', 'time'):
+        prompt = questions['intent_1_' + field]['instructions']
+        assert 'tool or task' in prompt or 'tool instructions' in prompt
+    time_prompt = questions['intent_1_time']['instructions']
+    assert 'never for a duration that is a tool or task parameter' in time_prompt
+
+
+def test_plain_message_with_tool_duration_does_not_ask_for_clarification(tmp_path):
+    import asyncio
+    from usr.plugins.jev_router.helpers import router
+    from usr.plugins.jev_router.helpers.pool import PoolEntry
+    from usr.plugins.jev_router.helpers.signals import Signals
+    entries = [PoolEntry('Blue', 'chat', 'Orion', 'ModelX'),
+               PoolEntry('Efficiency', 'chat', 'zai_coding', 'ModelY')]
+    message = ('Please use the wait tool for 8 seconds, then tell me why the '
+               'sky looks blue in one sentence.')
+    seen = []
+
+    async def query(client, state, questions, model):
+        seen.append(set(questions))
+        assert state['message'] == message
+        answers = {k: dict(type='choice', confidence=.99,
+                           choice='unset' if k.endswith('_time') else 'unused')
+                   for k in questions if k.startswith('intent_')}
+        answers['intent_count']['choice'] = '0'
+        answers.update(task_class=dict(type='choice', choice='chat', confidence=.99),
+                       complexity=dict(type='score', score=.1),
+                       vision_needed=dict(type='noul', noul=0),
+                       delegate_worthy=dict(type='noul', noul=0))
+        return {'answers': answers}
+
+    result = asyncio.run(router.route(
+        cfg={'enabled': True, 'jev_timeout_s': 2.0, 'delegation_threshold': 0.6},
+        entries=entries, policy_path=tmp_path / 'p.yaml', message=message,
+        attachments=[], query_fn=query, client=object(), jev_model='jev-latest',
+        model_factory=lambda e: f'MODEL[{e.preset_name}]',
+        telemetry_path=tmp_path / 't.db'))
+    assert len(seen) == 1 and 'intent_count' in seen[0]
+    assert result.rule != 'clarify_intent', result.reason
+    assert result.model is not None and result.model.startswith('MODEL[')
+    assert result.band and result.entry is not None
+
+
+
 def test_one_batch_with_dynamic_targets():
     import asyncio
     from usr.plugins.jev_router.helpers.pool import PoolEntry

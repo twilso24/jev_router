@@ -377,9 +377,13 @@ def _cacheable_answer(question, answer):
 
 
 def clear_delivery(context, delivery):
-    """Drop retained answers when the identified delivery finishes."""
+    """Release answers and the shared deadline when the routing call finishes."""
     if context is None or not delivery:
         return
+    # A later model call can reuse the message ID. Expiry alone must not
+    # restart the budget shared by profile selection, routing and retries.
+    with _budget_lock:
+        getattr(context, '_jev_deadlines', {}).pop(delivery, None)
     with _answer_lock:
         for key in list(_answer_cache):
             if key[1] == id(context) and key[2] == delivery:
@@ -574,8 +578,13 @@ def intent_questions(targets, times=()):
 
     counts = [str(n) for n in range(_INTENT_LIMIT + 1)]
     questions = {'intent_count': choice(
-        'Count explicit routing directives in the authored message, not quoted commands, '
-        'code or discussion. Use overflow if more than three, unclear if uncertain.',
+        'Count explicit routing directives in the authored message: instructions that '
+        'constrain or express a preference about which provider, preset, model or '
+        'billing/cost option should serve this chat. Do not count task or tool '
+        'instructions inside the message, such as "wait 8 seconds", "read this file" '
+        'or "answer in one sentence"; durations and numbers used by a tool or task are '
+        'not routing directives. Do not count quoted commands, code or discussion. '
+        'Use overflow if more than three, unclear if uncertain.',
         counts + ['overflow', 'unclear'])}
     fields = {
         'effect': ['exclude', 'require', 'prefer', 'avoid_soft', 'cancel'],
@@ -585,13 +594,21 @@ def intent_questions(targets, times=()):
     }
     for n in range(1, _INTENT_LIMIT + 1):
         for field, options in fields.items():
-            prompt = (f'Directive {n} in message order: {field}. Select unused for absent slots, '
-                      'unclear for ambiguous or unsupported values. Default scope conversation; '
-                      'unset means no time specified. Do not infer names from fragments.')
+            prompt = (f'Directive {n} in message order: {field}. A directive is an explicit '
+                      'routing instruction about a provider, preset, model or billing/cost '
+                      'option; task or tool instructions are not directives. Select unused for '
+                      'absent slots, unclear for ambiguous or unsupported values. Default scope '
+                      'conversation; unset means no time specified. Do not infer names from '
+                      'fragments.')
             if field == 'time':
-                prompt += (' Use period only for a matching configured current window. Use recurring_period for an explicit future repetition of a configured window. Use elapsed only for explicit durations with the matching unit. '
-                           'Use the named day_end for explicit zones. Never substitute an implicit '
-                           'zone or an unrelated number; choose unclear if not representable.')
+                prompt += (' Use elapsed only when a routing directive itself carries an '
+                           'explicit duration with the matching unit (for example, "avoid '
+                           'Orion for 30 minutes"); never for a duration that is a tool or '
+                           'task parameter such as waiting 8 seconds. Use period only for a '
+                           'matching configured current window. Use recurring_period for an '
+                           'explicit future repetition of a configured window. Use the named '
+                           'day_end for explicit zones. Never substitute an implicit zone or '
+                           'an unrelated number; choose unclear if not representable.')
             questions[f'intent_{n}_{field}'] = choice(prompt, ['unused', 'unclear', *options])
     return questions
 
